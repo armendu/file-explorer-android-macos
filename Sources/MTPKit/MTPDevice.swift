@@ -109,6 +109,8 @@ public final class MTPDevice: @unchecked Sendable {
                 throw MTPError.localFile("Couldn’t create “\(destination.lastPathComponent)”: \(String(cString: strerror(errno))).")
             }
             let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            // Before any data, so a crash or force quit mid-copy can't leave an unquarantined file.
+            LocalFiles.markQuarantined(destination)
             do {
                 var written: UInt64 = 0
                 _ = try session.transaction(MTP.Op.getObject, [object.id]) { chunk in
@@ -124,7 +126,6 @@ public final class MTPDevice: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: destination)
                 throw error
             }
-            LocalFiles.markQuarantined(destination)
             if let date = object.modified {
                 try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: destination.path)
             }

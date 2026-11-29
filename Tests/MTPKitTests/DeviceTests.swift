@@ -222,6 +222,19 @@ import Testing
         #expect(try await device.storages().count == 1)
     }
 
+    @Test func fileIsQuarantinedBeforeAnyDataLands() async throws {
+        let (_, device, object) = try await listedDevice(.init(parent: 0, name: "f.bin", data: Data(count: 100)))
+        let destination = try temporaryFolder().appendingPathComponent("f.bin")
+        let quarantined = OnceFlag()
+        try await device.download(object, to: destination) { _ in
+            if (try? destination.resourceValues(forKeys: [.quarantinePropertiesKey]))?.quarantineProperties != nil {
+                _ = quarantined.set()
+            }
+            return true
+        }
+        #expect(quarantined.isSet)
+    }
+
     @Test(arguments: [0, 1, 500, 512 - 12, mtpChunkSize - 12, mtpChunkSize, 2 * mtpChunkSize + 777])
     func contentSurvivesEveryBoundary(size: Int) async throws {
         try await roundTrip(size: size)

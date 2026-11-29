@@ -3,6 +3,13 @@
 Every pull request raises the version (`make bump`) and adds a section here for it, written for
 people who use the app.
 
+## 0.1.1 (2026-11-30)
+
+* Safari web archives (`.webarchive`) from the phone are shown in Finder instead of opened,
+  since they can run scripts.
+* Files copied from the phone are marked as downloads as soon as copying starts, so one left
+  behind by a crash or force quit is still checked by macOS before it opens.
+
 ## 0.1.0 (2026-11-29)
 
 The first version.
