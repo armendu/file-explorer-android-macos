@@ -292,7 +292,7 @@ func waitUntil(_ condition: () -> Bool) async throws {
 
     @Test(arguments: ["a.command", "a.sh", "a.tool", "a.py", "a.scpt", "a.jar", "a.app", "a.pkg", "a.dmg", "a.terminal",
                       "a.fileloc", "a.webloc", "a.inetloc", "a.url", "a.svg", "a.html", "a.mobileconfig", "a.shortcut",
-                      "noextension", "a.jpg.command", "a.unknownext"])
+                      "a.webarchive", "a.docm", "noextension", "a.jpg.command", "a.unknownext"])
     func anythingThatCouldRunCodeIsOnlyRevealed(name: String) {
         #expect(!row(name).opensDirectly)
     }

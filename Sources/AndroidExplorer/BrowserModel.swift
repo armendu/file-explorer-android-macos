@@ -30,7 +30,8 @@ struct FileRow: Identifiable, Hashable, Sendable {
 
     var opensDirectly: Bool {
         let safe: [UTType] = [.image, .audiovisualContent, .pdf, .plainText, .rtf, .compositeContent, .json]
-        let risky: [UTType] = [.script, .executable, .svg, .html]
+        // Web archives are composite content, not HTML, yet open in Safari and run their scripts.
+        let risky: [UTType] = [.script, .executable, .svg, .html, .webArchive]
         return safe.contains { type.conforms(to: $0) } && !risky.contains { type.conforms(to: $0) }
     }
 
