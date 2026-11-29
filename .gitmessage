@@ -1,0 +1,11 @@
+# <type>(<scope>): <summary in the imperative, lower case, no full stop>
+#
+# Types:  feat fix docs test build ci refactor perf chore revert
+# Scopes: mtp files app ui probe build ci  (omit if it spans everything)
+#
+# Keep the subject under ~72 characters. Then leave a blank line and explain
+# WHY, if why is not obvious. Skip the body entirely for a one-line change.
+#
+#   fix(mtp): give a delete ten minutes before calling it a disconnect
+#   feat(ui): rename from the context menu
+#   docs: explain the open policy in CLAUDE.md

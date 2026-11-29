@@ -1,0 +1,585 @@
+import AppKit
+import Foundation
+import MTPKit
+import Observation
+import UniformTypeIdentifiers
+
+struct Crumb: Hashable {
+    let handle: UInt32?
+    let name: String
+}
+
+struct Location: Hashable {
+    let storageID: UInt32
+    let path: [Crumb]
+    var folderHandle: UInt32? { path.last?.handle }
+}
+
+struct FileRow: Identifiable, Hashable, Sendable {
+    let object: MTPObject
+    let kind: String
+    let type: UTType
+
+    var id: UInt32 { object.id }
+    var name: String { object.name }
+    var isFolder: Bool { object.isFolder }
+    var size: UInt64 { object.size }
+    var modified: Date { object.modified ?? .distantPast }
+
+    func matches(_ other: String) -> Bool { FileName.matchKey(name) == FileName.matchKey(other) }
+
+    var opensDirectly: Bool {
+        let safe: [UTType] = [.image, .audiovisualContent, .pdf, .plainText, .rtf, .compositeContent, .json]
+        let risky: [UTType] = [.script, .executable, .svg, .html]
+        return safe.contains { type.conforms(to: $0) } && !risky.contains { type.conforms(to: $0) }
+    }
+
+    init(_ object: MTPObject) {
+        self.object = object
+        let ext = (object.name as NSString).pathExtension
+        type = object.isFolder ? .folder : (UTType(filenameExtension: ext) ?? .data)
+        kind = type.localizedDescription ?? (ext.isEmpty ? "Document" : "\(ext.uppercased()) file")
+    }
+}
+
+struct Transfer {
+    var title: String
+    var detail = "Preparing…"
+    var completedBytes: UInt64 = 0
+    var totalBytes: UInt64 = 0
+    var completedSteps = 0
+    var totalSteps = 0
+    var cancelRequested = false
+
+    /// By bytes when there are any, otherwise by steps (deletes); nil while preparing.
+    var fraction: Double? {
+        if totalBytes > 0 { return min(1, Double(completedBytes) / Double(totalBytes)) }
+        return totalSteps > 0 ? Double(completedSteps) / Double(totalSteps) : nil
+    }
+}
+
+struct TransferStep {
+    let label: String
+    let bytes: UInt64
+    let action: (ProgressBox) async throws -> Void
+}
+
+struct AlertMessage {
+    let title: String
+    let message: String
+}
+
+enum NamePrompt {
+    case newFolder
+    case rename(FileRow)
+
+    var row: FileRow? {
+        if case .rename(let row) = self { row } else { nil }
+    }
+}
+
+enum ConnectionState {
+    case waiting
+    case connecting(String)
+    case locked
+    case connected
+    case failed(String)
+    case ejected(String)
+}
+
+@MainActor
+@Observable
+final class BrowserModel {
+    private(set) var state: ConnectionState = .waiting
+    private(set) var device: MTPDevice?
+    private(set) var storages: [MTPStorage] = []
+
+    private(set) var location: Location?
+    private(set) var rows: [FileRow] = [] { didSet { updateVisibleRows() } }
+    private(set) var visibleRows: [FileRow] = []
+    private(set) var isLoading = false
+    private(set) var listError: String?
+    private var backStack: [Location] = []
+    private var forwardStack: [Location] = []
+    private var loadTask: Task<Void, Never>?
+
+    var selection = Set<UInt32>()
+    var sortOrder = [KeyPathComparator(\FileRow.name, comparator: .localizedStandard)] { didSet { updateVisibleRows() } }
+    var searchText = "" { didSet { updateVisibleRows() } }
+    var showHiddenFiles = false { didSet { updateVisibleRows() } }
+
+    private(set) var transfer: Transfer?
+    var alert: AlertMessage?
+    var pendingDeletion: PendingDeletion?
+    var namePrompt: NamePrompt?
+    var nameDraft = ""
+
+    struct PendingDeletion: Sendable {
+        let device: MTPDevice
+        let rows: [FileRow]
+    }
+
+    init(autoConnect: Bool = true) {
+        guard autoConnect else { return }
+        LocalFiles.clearTemporaryFiles()
+        Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await tick()
+                try? await Task.sleep(for: .seconds(1.5))
+            }
+        }
+    }
+
+    // MARK: Derived state
+
+    var deviceName: String { device?.name ?? "" }
+    var currentStorage: MTPStorage? { storages.first { $0.id == location?.storageID } }
+    var canGoBack: Bool { !backStack.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+    var canGoUp: Bool { (location?.path.count ?? 0) > 1 }
+    var selectedRows: [FileRow] { rows(for: selection) }
+    var canCopy: Bool { !selectedRows.isEmpty && transfer == nil }
+    var canModify: Bool { location != nil && currentStorage?.isReadOnly == false && transfer == nil }
+    var canDelete: Bool { canModify && !selectedRows.isEmpty }
+
+    var statusText: String {
+        let count = visibleRows.count
+        let selected = selectedRows.count
+        var text = selected > 0 ? "\(selected) of \(count) selected" : "\(count) item\(count == 1 ? "" : "s")"
+        if let storage = currentStorage { text += ", \(byteCount(storage.freeSpace)) available" }
+        return text
+    }
+
+    func rows(for ids: Set<UInt32>) -> [FileRow] { visibleRows.filter { ids.contains($0.id) } }
+
+    private func updateVisibleRows() {
+        var list = rows
+        if !showHiddenFiles { list.removeAll { $0.name.hasPrefix(".") } }
+        if !searchText.isEmpty { list.removeAll { !$0.name.localizedCaseInsensitiveContains(searchText) } }
+        let sorted = list.sorted(using: sortOrder)
+        visibleRows = sorted.filter(\.isFolder) + sorted.filter { !$0.isFolder }
+    }
+
+    // MARK: Connection
+
+    private func tick() async {
+        switch state {
+        case .waiting, .failed:
+            let candidates = MTPDeviceFinder.candidates()
+            if candidates.isEmpty { state = .waiting } else { await connect(candidates) }
+        case .ejected:
+            if MTPDeviceFinder.candidates().isEmpty { state = .waiting }
+        case .locked:
+            await refreshStorages()
+        case .connected, .connecting:
+            break
+        }
+    }
+
+    private func connect(_ candidates: [MTPCandidate]) async {
+        if case .waiting = state { state = .connecting(candidates[0].productName) }
+        var firstError: Error?
+        for candidate in candidates {
+            let onDisconnect: @Sendable () -> Void = { [weak self] in
+                Task { @MainActor in self?.deviceWentAway() }
+            }
+            do {
+                await attach(try await Self.open(candidate, onDisconnect: onDisconnect))
+                return
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        state = .failed(firstError?.localizedDescription ?? "The device couldn’t be opened.")
+    }
+
+    /// Opening blocks on USB I/O, so it runs on a dispatch thread rather than the shared task pool.
+    private nonisolated static func open(_ candidate: MTPCandidate,
+                                         onDisconnect: @escaping @Sendable () -> Void) async throws -> MTPDevice {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result { try MTPDeviceFinder.open(candidate, onDisconnect: onDisconnect) })
+            }
+        }
+    }
+
+    func attach(_ opened: MTPDevice) async {
+        device = opened
+        await refreshStorages()
+    }
+
+    /// Called from the device's disconnect callback; callbacks from older devices find a live device and do nothing.
+    func deviceWentAway() {
+        guard device?.isDisconnected == true else { return }
+        releaseDevice()
+        state = .waiting
+    }
+
+    /// Ends the session so another app can use the device; reconnects once it's unplugged or on request.
+    func eject() {
+        guard device != nil, transfer == nil else { return }
+        let name = deviceName
+        releaseDevice()
+        state = .ejected(name)
+    }
+
+    func connectAgain() {
+        if case .ejected = state { state = .waiting }
+    }
+
+    /// Stops any transfer, waits for its cleanup, then ends the session.
+    func shutdown() async {
+        cancelTransfer()
+        for _ in 0..<100 where transfer != nil { try? await Task.sleep(for: .milliseconds(100)) }
+        await device?.close()
+    }
+
+    private func releaseDevice() {
+        if let old = device { Task { await old.close() } }
+        device = nil
+        storages = []
+        location = nil
+        rows = []
+        selection = []
+        backStack = []
+        forwardStack = []
+        listError = nil
+        pendingDeletion = nil
+        namePrompt = nil
+        loadTask?.cancel()
+        isLoading = false
+        transfer?.cancelRequested = true
+    }
+
+    func refreshStorages() async {
+        guard let device else { return }
+        do {
+            let list = try await device.storages()
+            guard self.device === device else { return }
+            storages = list
+            guard let first = list.first else {
+                state = .locked
+                return
+            }
+            state = .connected
+            if location == nil || currentStorage == nil { open(storage: first, recordHistory: false) }
+        } catch {
+            guard self.device === device else { return }
+            releaseDevice()
+            state = .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: Navigation
+
+    func open(storage: MTPStorage, recordHistory: Bool = true) {
+        navigate(to: Location(storageID: storage.id, path: [Crumb(handle: nil, name: storage.displayName)]),
+                 recordHistory: recordHistory)
+    }
+
+    func open(_ row: FileRow) {
+        guard let location else { return }
+        if row.isFolder {
+            navigate(to: Location(storageID: location.storageID,
+                                  path: location.path + [Crumb(handle: row.id, name: row.name)]))
+        } else {
+            openFile(row)
+        }
+    }
+
+    func go(toCrumbAt index: Int) {
+        guard let location, index < location.path.count - 1 else { return }
+        navigate(to: Location(storageID: location.storageID, path: Array(location.path.prefix(index + 1))))
+    }
+
+    func goUp() {
+        if let location, canGoUp { go(toCrumbAt: location.path.count - 2) }
+    }
+
+    func goBack() {
+        guard let previous = backStack.popLast(), let location else { return }
+        forwardStack.append(location)
+        navigate(to: previous, recordHistory: false)
+    }
+
+    func goForward() {
+        guard let next = forwardStack.popLast(), let location else { return }
+        backStack.append(location)
+        navigate(to: next, recordHistory: false)
+    }
+
+    func reload() {
+        guard let location else { return }
+        navigate(to: location, recordHistory: false)
+        Task { await refreshStorages() }
+    }
+
+    private func navigate(to target: Location, recordHistory: Bool = true) {
+        if recordHistory, let location, location != target {
+            backStack.append(location)
+            forwardStack.removeAll()
+        }
+        if location != target {
+            selection = []
+            searchText = ""
+            rows = []
+        }
+        location = target
+        load(target)
+    }
+
+    private func load(_ target: Location) {
+        guard let device else { return }
+        loadTask?.cancel()
+        isLoading = true
+        listError = nil
+        loadTask = Task {
+            defer { if !Task.isCancelled { isLoading = false } }
+            do {
+                let objects = try await device.children(storage: target.storageID, parent: target.folderHandle)
+                guard !Task.isCancelled else { return }
+                rows = objects.map(FileRow.init)
+                selection = selection.filter { id in rows.contains { $0.id == id } }
+            } catch {
+                guard !Task.isCancelled, !device.isDisconnected else { return }
+                rows = []
+                listError = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: Transfers
+
+    func cancelTransfer() { transfer?.cancelRequested = true }
+
+    /// Documents and media open in their app; anything that could run code is only shown in Finder.
+    func openFile(_ row: FileRow) {
+        perform("Opening “\(row.name)”") { [self] in
+            let url = try await downloadToTemporaryFile(row.object)
+            if row.opensDirectly {
+                NSWorkspace.shared.open(url)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                alert = AlertMessage(title: "“\(row.name)” wasn’t opened",
+                                     message: "Files of this kind can run code, so it’s shown in Finder instead.")
+            }
+        }
+    }
+
+    /// Used by drag-out; shows progress and can be cancelled like any other transfer.
+    func exportForDrag(_ object: MTPObject) async throws -> URL {
+        try await withTransfer("Copying “\(object.name)”") { try await downloadToTemporaryFile(object) }
+    }
+
+    private func downloadToTemporaryFile(_ object: MTPObject) async throws -> URL {
+        guard let device else { throw MTPError.disconnected }
+        let folder = LocalFiles.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent(object.name)
+        try await runSteps([TransferStep(label: object.name, bytes: object.size) { progress in
+            try await device.download(object, to: url, progress: progress.update)
+        }])
+        return url
+    }
+
+    func copySelectionToMac() {
+        guard canCopy else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Copy Here"
+        panel.message = "Choose where to copy \(Self.describe(selectedRows.map(\.name)))."
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        copySelection(to: folder)
+    }
+
+    func copySelection(to folder: URL) {
+        let objects = selectedRows.map(\.object)
+        guard let device, canCopy else { return }
+        perform("Copying \(Self.describe(objects.map(\.name)))") { [self] in
+            let plan = try await TransferPlanner.download(objects, into: folder) { try await self.scan($0, on: device) }
+            for url in plan.folders {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                LocalFiles.markQuarantined(url)
+            }
+            try await runSteps(plan.files.map { item in
+                TransferStep(label: item.object.name, bytes: item.object.size) { progress in
+                    try await device.download(item.object, to: item.destination, progress: progress.update)
+                }
+            })
+        }
+    }
+
+    func chooseFilesToUpload() {
+        guard canModify else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Copy to Device"
+        guard panel.runModal() == .OK else { return }
+        upload(panel.urls)
+    }
+
+    /// Copies Mac files and folders into the current folder; taken names get " 2" etc.
+    func upload(_ urls: [URL]) {
+        let ownTemp = LocalFiles.temporaryDirectory.resolvingSymlinksInPath().path + "/"
+        let sources = urls.filter { $0.isFileURL && !$0.resolvingSymlinksInPath().path.hasPrefix(ownTemp) }
+        guard let device, let location, let storage = currentStorage, canModify, !sources.isEmpty else { return }
+
+        perform("Copying \(Self.describe(sources.map(\.lastPathComponent))) to \(device.name)", reloadAfter: true) { [self] in
+            let plan = try await Task.detached { try TransferPlanner.upload(sources) }.value
+            let needed = plan.reduce(0) { $0 + $1.size }
+            let available = try await device.storages().first { $0.id == storage.id }?.freeSpace ?? 0
+            guard needed <= available else { throw MTPError.notEnoughSpace(needed: needed, available: available) }
+
+            let existing = try await device.children(storage: storage.id, parent: location.folderHandle).map(\.name)
+            let names = try TransferPlanner.deviceNames(for: plan, existing: existing)
+
+            var handles: [[String]: UInt32] = [:]
+            try await runSteps(zip(plan, names).map { item, name in
+                TransferStep(label: name, bytes: item.size) { progress in
+                    var parent = location.folderHandle
+                    if item.path.count > 1 {
+                        guard let created = handles[Array(item.path.dropLast())] else {
+                            throw MTPError.localFile("The folder for “\(name)” wasn’t created.")
+                        }
+                        parent = created
+                    }
+                    let created = item.isFolder
+                        ? try await device.makeFolder(name, storage: storage.id, parent: parent)
+                        : try await device.upload(item.source, as: name, storage: storage.id, parent: parent,
+                                                  progress: progress.update)
+                    handles[item.path] = created.id
+                }
+            })
+        }
+    }
+
+    func beginNewFolder() {
+        guard canModify else { return }
+        nameDraft = FileName.unique("untitled folder", isFolder: true) { name in rows.contains { $0.matches(name) } }
+        namePrompt = .newFolder
+    }
+
+    func beginRename() {
+        guard canModify, selectedRows.count == 1, let row = selectedRows.first else { return }
+        nameDraft = row.name
+        namePrompt = .rename(row)
+    }
+
+    /// Why the drafted name can't be used, shown live in the name sheet.
+    var nameProblem: String? {
+        guard let prompt = namePrompt else { return nil }
+        let name = trimmedDraft
+        if name == prompt.row?.name { return nil }
+        if let problem = FileName.deviceNameProblem(name) { return problem }
+        guard let clash = rows.first(where: { $0.matches(name) && $0.id != prompt.row?.id }) else { return nil }
+        return "An item named “\(clash.name)” already exists here."
+    }
+
+    private var trimmedDraft: String { nameDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func commitName() {
+        guard let prompt = namePrompt, nameProblem == nil, let device, let location, canModify else { return }
+        namePrompt = nil
+        let name = trimmedDraft
+        guard let original = prompt.row else {
+            perform("Creating “\(name)”", reloadAfter: true) { [self] in
+                selection = [try await device.makeFolder(name, storage: location.storageID, parent: location.folderHandle).id]
+            }
+            return
+        }
+        guard name != original.name else { return }
+        perform("Renaming “\(original.name)”", reloadAfter: true) { [self] in
+            selection = [try await device.rename(original.object, to: name).id]
+        }
+    }
+
+    func requestDeletion() {
+        guard let device, canDelete else { return }
+        pendingDeletion = PendingDeletion(device: device, rows: selectedRows)
+    }
+
+    func confirmDeletion(_ pending: PendingDeletion) {
+        pendingDeletion = nil
+        guard pending.device === device else { return }
+        perform("Deleting \(Self.describe(pending.rows.map(\.name)))", reloadAfter: true) { [self] in
+            try await runSteps(pending.rows.map { row in
+                TransferStep(label: row.name, bytes: 0) { _ in try await pending.device.delete(row.object) }
+            })
+        }
+    }
+
+    private func scan(_ folder: MTPObject, on device: MTPDevice) async throws -> [MTPObject] {
+        if transfer?.cancelRequested != false { throw MTPError.cancelled }
+        transfer?.detail = "Scanning “\(folder.name)”…"
+        return try await device.children(storage: folder.storageID, parent: folder.id)
+    }
+
+    private func withTransfer<T>(_ title: String, _ work: () async throws -> T) async throws -> T {
+        guard transfer == nil else { throw MTPError.transferInProgress }
+        transfer = Transfer(title: title)
+        defer { transfer = nil }
+        return try await work()
+    }
+
+    private func perform(_ title: String, reloadAfter: Bool = false, _ work: @escaping () async throws -> Void) {
+        Task {
+            do {
+                try await withTransfer(title, work)
+            } catch where (error as? MTPError) != .cancelled {
+                alert = AlertMessage(title: "\(title) failed", message: error.localizedDescription)
+            } catch {}
+            if reloadAfter { reload() }
+        }
+    }
+
+    func runSteps(_ steps: [TransferStep]) async throws {
+        transfer?.totalBytes = steps.reduce(0) { $0 + $1.bytes }
+        transfer?.totalSteps = steps.count
+        var done: UInt64 = 0
+        for (index, step) in steps.enumerated() {
+            if transfer?.cancelRequested != false { throw MTPError.cancelled }
+            transfer?.detail = steps.count > 1 ? "\(index + 1) of \(steps.count): \(step.label)" : step.label
+            let progress = ProgressBox()
+            let base = done
+            let watcher = Task { [weak self] in
+                while !Task.isCancelled {
+                    self?.transfer?.completedBytes = base + progress.bytes
+                    if self?.transfer?.cancelRequested != false { progress.cancel() }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
+            defer { watcher.cancel() }
+            try await step.action(progress)
+            done += step.bytes
+            transfer?.completedBytes = done
+            transfer?.completedSteps = index + 1
+        }
+    }
+
+    private static func describe(_ names: [String]) -> String {
+        names.count == 1 ? "“\(names[0])”" : "\(names.count) items"
+    }
+}
+
+/// Progress and cancel flag shared between the USB queue and the UI.
+final class ProgressBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedBytes: UInt64 = 0
+    private var cancelled = false
+
+    var bytes: UInt64 { lock.withLock { storedBytes } }
+    func cancel() { lock.withLock { cancelled = true } }
+
+    /// Records progress; false once cancelled.
+    @Sendable func update(_ bytes: UInt64) -> Bool {
+        lock.withLock {
+            storedBytes = bytes
+            return !cancelled
+        }
+    }
+}

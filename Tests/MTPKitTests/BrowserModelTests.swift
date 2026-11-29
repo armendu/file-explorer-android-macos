@@ -1,0 +1,420 @@
+import Foundation
+import Testing
+@testable import AndroidExplorer
+@testable import MTPKit
+
+/// A model attached to `fake`, after its first listing has arrived.
+@MainActor
+func connectedModel(_ fake: FakeDevice) async throws -> (BrowserModel, MTPDevice) {
+    let model = BrowserModel(autoConnect: false)
+    let device = try MTPDevice.testDevice(fake) { [weak model] in
+        Task { @MainActor in model?.deviceWentAway() }
+    }
+    await model.attach(device)
+    try await waitUntil { !model.rows.isEmpty || model.listError != nil }
+    return (model, device)
+}
+
+@MainActor
+func waitUntil(_ condition: () -> Bool) async throws {
+    for _ in 0..<300 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(condition())
+}
+
+@MainActor @Suite struct ConnectionTests {
+    @Test func connectsAndListsSanitizedNames() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "../x", isFolder: true))
+        let (model, _) = try await connectedModel(fake)
+        guard case .connected = model.state else { Issue.record("not connected"); return }
+        #expect(model.rows.map(\.name) == [".._x"])
+        #expect(model.visibleRows.isEmpty)
+    }
+
+    @Test func disconnectClearsPendingDialogs() async throws {
+        let fake = FakeDevice()
+        let handle = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, device) = try await connectedModel(fake)
+        model.selection = [handle]
+        model.requestDeletion()
+        model.beginRename()
+        device.markDisconnected()
+        try await waitUntil { model.device == nil }
+        #expect(model.pendingDeletion == nil)
+        #expect(model.namePrompt == nil)
+        guard case .waiting = model.state else { Issue.record("state should be waiting"); return }
+    }
+
+    @Test func callbackFromAnOldDeviceIsIgnored() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, _) = try await connectedModel(fake)
+        let old = try MTPDevice.testDevice(FakeDevice())
+        old.markDisconnected()
+        model.deviceWentAway()
+        #expect(model.device != nil)
+    }
+
+    @Test func storagesArrivingAfterDisconnectAreDropped() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, device) = try await connectedModel(fake)
+        fake.override = { c in
+            guard c.op == MTP.Op.getStorageIDs else { return nil }
+            device.markDisconnected()
+            let handled = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                model.deviceWentAway()
+                handled.signal()
+            }
+            handled.wait()
+            return nil
+        }
+        await model.refreshStorages()
+        guard case .waiting = model.state else { Issue.record("state should be waiting"); return }
+        #expect(model.storages.isEmpty)
+    }
+
+    @Test func ejectClosesTheSessionUntilAskedToConnect() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, _) = try await connectedModel(fake)
+        model.eject()
+        guard case .ejected(let name) = model.state else { Issue.record("state should be ejected"); return }
+        #expect(name == "Test Tab")
+        try await waitUntil { fake.commands.last?.op == MTP.Op.closeSession }
+        model.connectAgain()
+        guard case .waiting = model.state else { Issue.record("state should be waiting"); return }
+    }
+
+    @Test func leavingAFolderCancelsItsListing() async throws {
+        let fake = FakeDevice()
+        let big = fake.add(.init(parent: 0, name: "Big", isFolder: true))
+        for i in 0..<60 { _ = fake.add(.init(parent: big, name: "f\(i)")) }
+        let (model, _) = try await connectedModel(fake)
+        fake.readDelay = 0.01
+        model.open(model.rows[0])
+        try await Task.sleep(for: .milliseconds(50))
+        model.goBack()
+        try await waitUntil { model.rows.map(\.name) == ["Big"] && !model.isLoading }
+        let infoRequests = fake.commands.filter { $0.op == MTP.Op.getObjectInfo && $0.params[0] != big }
+        #expect(infoRequests.count < 30)
+    }
+}
+
+@MainActor @Suite struct DeletionTests {
+    @Test func confirmedDeletionRemovesEverySelectedItem() async throws {
+        let fake = FakeDevice()
+        let ids = ["a", "b", "c"].map { fake.add(.init(parent: 0, name: $0)) }
+        let (model, _) = try await connectedModel(fake)
+        model.selection = Set(ids)
+        model.requestDeletion()
+        let pending = try #require(model.pendingDeletion)
+        model.confirmDeletion(pending)
+        #expect(model.pendingDeletion == nil)
+        try await waitUntil { model.rows.isEmpty && model.transfer == nil }
+        #expect(fake.objects.isEmpty)
+    }
+
+    @Test func staleDeletionIsIgnoredOnNewSession() async throws {
+        let oldFake = FakeDevice()
+        let handle = oldFake.add(.init(parent: 0, name: "a.txt"))
+        let (model, _) = try await connectedModel(oldFake)
+        model.selection = [handle]
+        model.requestDeletion()
+        let pending = try #require(model.pendingDeletion)
+
+        let newFake = FakeDevice()
+        _ = newFake.add(.init(parent: 0, name: "unrelated.txt"))
+        await model.attach(try MTPDevice.testDevice(newFake))
+        model.confirmDeletion(pending)
+        #expect(model.transfer == nil)
+        #expect(!newFake.commands.contains { $0.op == MTP.Op.deleteObject })
+        #expect(!oldFake.commands.contains { $0.op == MTP.Op.deleteObject })
+    }
+}
+
+@MainActor @Suite struct UploadModelTests {
+    @Test func nestedFoldersKeepTheirShape() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "existing.txt"))
+        let (model, _) = try await connectedModel(fake)
+        let top = try temporaryFolder().appendingPathComponent("Top")
+        try FileManager.default.createDirectory(at: top.appendingPathComponent("Sub"), withIntermediateDirectories: true)
+        try Data("a".utf8).write(to: top.appendingPathComponent("a.txt"))
+        try Data("bb".utf8).write(to: top.appendingPathComponent("Sub/b.txt"))
+
+        model.upload([top])
+        try await waitUntil { model.rows.count == 2 && model.transfer == nil }
+        #expect(model.alert == nil)
+        func handle(_ name: String) -> UInt32? { fake.objects.first { $0.value.name == name }?.key }
+        let topHandle = try #require(handle("Top"))
+        let subHandle = try #require(handle("Sub"))
+        #expect(fake.objects[topHandle]?.parent == 0)
+        #expect(fake.objects[subHandle]?.parent == topHandle)
+        #expect(fake.objects[try #require(handle("a.txt"))]?.parent == topHandle)
+        #expect(fake.objects[try #require(handle("b.txt"))]?.data == Data("bb".utf8))
+    }
+
+    @Test func notEnoughSpaceStopsBeforeCreatingAnything() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        fake.freeSpace = 5
+        let (model, _) = try await connectedModel(fake)
+        let source = try temporaryFolder().appendingPathComponent("big.bin")
+        try Data(count: 10).write(to: source)
+        model.upload([source])
+        try await waitUntil { model.alert != nil }
+        #expect(model.alert?.message == MTPError.notEnoughSpace(needed: 10, available: 5).localizedDescription)
+        #expect(!fake.commands.contains { $0.op == MTP.Op.sendObjectInfo })
+    }
+
+    @Test func filesDraggedOutOfTheAppAreNotCopiedBack() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, _) = try await connectedModel(fake)
+        let own = LocalFiles.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: own) }
+        try Data("x".utf8).write(to: own.appendingPathComponent("a.txt"))
+        let before = fake.commands.count
+        model.upload([own.appendingPathComponent("a.txt")])
+        #expect(model.transfer == nil)
+        #expect(fake.commands.count == before)
+    }
+
+    @Test func cancelBeforeCopyingStartsSendsNothing() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, _) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        let source = try temporaryFolder().appendingPathComponent("s.bin")
+        try Data(count: 100).write(to: source)
+        model.upload([source])
+        try await waitUntil { model.transfer != nil }
+        model.cancelTransfer()
+        try await waitUntil { model.transfer == nil }
+        #expect(model.alert == nil)
+        #expect(!fake.commands.contains { $0.op == MTP.Op.sendObjectInfo })
+    }
+
+    @Test func unplugMidTransferEndsItAndReturnsToWaiting() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, device) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        let source = try temporaryFolder().appendingPathComponent("s.bin")
+        try Data(count: 100).write(to: source)
+        model.upload([source])
+        try await waitUntil { model.transfer != nil }
+        device.markDisconnected()
+        try await waitUntil { model.device == nil && model.transfer == nil }
+        guard case .waiting = model.state else { Issue.record("state should be waiting"); return }
+    }
+
+    @Test func shutdownStopsTheTransferAndClosesTheSession() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, _) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        let source = try temporaryFolder().appendingPathComponent("s.bin")
+        try Data(count: 100).write(to: source)
+        model.upload([source])
+        try await waitUntil { model.transfer != nil }
+        await model.shutdown()
+        #expect(model.transfer == nil)
+        #expect(fake.commands.last?.op == MTP.Op.closeSession)
+    }
+}
+
+@MainActor @Suite struct CopyToMacTests {
+    @Test func copiesFoldersRecursivelyAndQuarantinesEverything() async throws {
+        let fake = FakeDevice()
+        let folder = fake.add(.init(parent: 0, name: "DCIM", isFolder: true))
+        _ = fake.add(.init(parent: folder, name: "p.jpg", data: Data("jpg".utf8)))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [folder]
+        let destination = try temporaryFolder()
+        model.copySelection(to: destination)
+        let file = destination.appendingPathComponent("DCIM/p.jpg")
+        try await waitUntil { model.transfer == nil && FileManager.default.fileExists(atPath: file.path) }
+        #expect(model.alert == nil)
+        #expect(try Data(contentsOf: file) == Data("jpg".utf8))
+        for url in [file, destination.appendingPathComponent("DCIM")] {
+            #expect(try url.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties != nil)
+        }
+    }
+
+    @Test func secondTransferWaitsForTheFirst() async throws {
+        let fake = FakeDevice()
+        let handle = fake.add(.init(parent: 0, name: "a.txt", data: Data("a".utf8)))
+        let (model, _) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        model.selection = [handle]
+        model.copySelection(to: try temporaryFolder())
+        try await waitUntil { model.transfer != nil }
+        #expect(!model.canCopy && !model.canModify)
+        await #expect(throws: MTPError.transferInProgress) { try await model.exportForDrag(model.rows[0].object) }
+    }
+}
+
+@MainActor @Suite struct StatusTests {
+    @Test func statusCountsSelection() async throws {
+        let fake = FakeDevice()
+        let ids = ["a", "b", "c"].map { fake.add(.init(parent: 0, name: $0)) }
+        let (model, _) = try await connectedModel(fake)
+        #expect(model.statusText == "3 items, 20 GB available")
+        model.selection = [ids[0], ids[1]]
+        #expect(model.statusText == "2 of 3 selected, 20 GB available")
+    }
+
+    @Test func progressFallsBackToStepsWithoutBytes() {
+        var transfer = Transfer(title: "Deleting")
+        #expect(transfer.fraction == nil)
+        transfer.totalSteps = 4
+        transfer.completedSteps = 1
+        #expect(transfer.fraction == 0.25)
+        transfer.totalBytes = 100
+        transfer.completedBytes = 50
+        #expect(transfer.fraction == 0.5)
+    }
+}
+
+@Suite struct OpenPolicyTests {
+    private func row(_ name: String) -> FileRow {
+        FileRow(MTPObject(id: 1, storageID: 1, name: name, isFolder: false, size: 1, modified: nil))
+    }
+
+    @Test(arguments: ["a.jpg", "a.HEIC", "a.mp4", "a.mp3", "a.pdf", "a.txt", "a.csv", "a.docx", "a.xlsx", "a.json", "a.rtf"])
+    func documentsAndMediaOpen(name: String) {
+        #expect(row(name).opensDirectly)
+    }
+
+    @Test(arguments: ["a.command", "a.sh", "a.tool", "a.py", "a.scpt", "a.jar", "a.app", "a.pkg", "a.dmg", "a.terminal",
+                      "a.fileloc", "a.webloc", "a.inetloc", "a.url", "a.svg", "a.html", "a.mobileconfig", "a.shortcut",
+                      "noextension", "a.jpg.command", "a.unknownext"])
+    func anythingThatCouldRunCodeIsOnlyRevealed(name: String) {
+        #expect(!row(name).opensDirectly)
+    }
+}
+
+@MainActor @Suite struct NamePromptTests {
+    private func expectRejected(_ model: BrowserModel, _ fake: FakeDevice, _ names: [String], begin: () -> Void) {
+        let before = fake.commands.count
+        for name in names {
+            begin()
+            model.nameDraft = name
+            model.commitName()
+            #expect(model.nameProblem != nil, "\(name)")
+            #expect(model.namePrompt != nil, "the sheet stays open for \(name)")
+            model.namePrompt = nil
+        }
+        #expect(fake.commands.count == before)
+    }
+
+    @Test func newFolderRejectsBadAndDuplicateNames() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "Caf\u{E9}", isFolder: true))
+        let (model, _) = try await connectedModel(fake)
+        expectRejected(model, fake, ["..", "a/b", "caf\u{E9}", "cafe\u{301}", "   "]) { model.beginNewFolder() }
+    }
+
+    @Test func newFolderSuggestsAFreeNameAndSelectsTheResult() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "Untitled Folder", isFolder: true))
+        let (model, _) = try await connectedModel(fake)
+        model.beginNewFolder()
+        #expect(model.nameDraft == "untitled folder 2")
+        #expect(model.nameProblem == nil)
+        model.commitName()
+        #expect(model.namePrompt == nil)
+        try await waitUntil { !model.selectedRows.isEmpty }
+        #expect(model.selectedRows.map(\.name) == ["untitled folder 2"])
+    }
+
+    @Test func renameChangesTheNameOnTheDevice() async throws {
+        let fake = FakeDevice()
+        let handle = fake.add(.init(parent: 0, name: "old.txt"))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [handle]
+        model.beginRename()
+        #expect(model.nameDraft == "old.txt")
+        model.nameDraft = "  New.txt "
+        model.commitName()
+        try await waitUntil { model.rows.map(\.name) == ["New.txt"] }
+        #expect(fake.objects[handle]?.name == "New.txt")
+        #expect(model.selection == [handle])
+    }
+
+    @Test func renameAllowsChangingOnlyTheCase() async throws {
+        let fake = FakeDevice()
+        let handle = fake.add(.init(parent: 0, name: "photo.jpg"))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [handle]
+        model.beginRename()
+        model.nameDraft = "Photo.jpg"
+        #expect(model.nameProblem == nil)
+        model.commitName()
+        try await waitUntil { model.rows.map(\.name) == ["Photo.jpg"] }
+    }
+
+    @Test func renameRejectsClashesAndBadNames() async throws {
+        let fake = FakeDevice()
+        let handle = fake.add(.init(parent: 0, name: "a.txt"))
+        _ = fake.add(.init(parent: 0, name: "b.txt"))
+        let (model, _) = try await connectedModel(fake)
+        expectRejected(model, fake, ["B.TXT", "x/y", "", ".."]) {
+            model.selection = [handle]
+            model.beginRename()
+        }
+    }
+
+    @Test func unchangedRenameDoesNothing() async throws {
+        let fake = FakeDevice()
+        let handle = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, _) = try await connectedModel(fake)
+        let before = fake.commands.count
+        model.selection = [handle]
+        model.beginRename()
+        model.commitName()
+        #expect(model.namePrompt == nil && model.transfer == nil)
+        #expect(fake.commands.count == before)
+    }
+
+    @Test func readOnlyStorageRefusesNamePrompts() async throws {
+        let fake = FakeDevice()
+        fake.storageAccess = 1
+        let handle = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [handle]
+        model.beginRename()
+        model.beginNewFolder()
+        #expect(model.namePrompt == nil)
+    }
+
+    @Test func failuresGetATitleNamingTheAction() async throws {
+        let fake = FakeDevice()
+        let handle = fake.add(.init(parent: 0, name: "a.txt"))
+        let (model, _) = try await connectedModel(fake)
+        fake.override = { c in c.op == MTP.Op.setObjectPropValue ? [FakeDevice.response(0x200F, c.tid)] : nil }
+        model.selection = [handle]
+        model.beginRename()
+        model.nameDraft = "b.txt"
+        model.commitName()
+        try await waitUntil { model.alert != nil }
+        #expect(model.alert?.title == "Renaming “a.txt” failed")
+        #expect(model.alert?.message.contains("access denied") == true)
+    }
+
+    @Test func uploadRenamesAroundExistingNames() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "Caf\u{E9}.txt"))
+        let (model, _) = try await connectedModel(fake)
+        let source = try temporaryFolder().appendingPathComponent("cafe\u{301}.txt")
+        try Data("hi".utf8).write(to: source)
+        model.upload([source])
+        try await waitUntil { model.rows.count == 2 }
+        #expect(model.alert == nil)
+        #expect(Set(fake.objects.values.map(\.name)) == ["Caf\u{E9}.txt", "cafe\u{301} 2.txt"])
+    }
+}

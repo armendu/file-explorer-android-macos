@@ -1,0 +1,396 @@
+import AppKit
+import MTPKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct BrowserView: View {
+    @Environment(BrowserModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        NavigationSplitView {
+            Sidebar()
+                .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
+        } detail: {
+            VStack(spacing: 0) {
+                FileTable()
+                Divider()
+                PathBar()
+            }
+            .overlay(alignment: .bottom) {
+                if let transfer = model.transfer {
+                    TransferPanel(transfer: transfer)
+                        .padding(.bottom, 44)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.snappy, value: model.transfer != nil)
+        }
+        .navigationTitle(model.location?.path.last?.name ?? model.deviceName)
+        .navigationSubtitle(model.deviceName)
+        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search this folder")
+        .toolbar { BrowserToolbar() }
+        .sheet(isPresented: Binding(isPresent: $model.namePrompt)) { NameSheet() }
+        .confirmationDialog(deletionTitle, isPresented: Binding(isPresent: $model.pendingDeletion),
+                            presenting: model.pendingDeletion) { pending in
+            Button("Delete", role: .destructive) { model.confirmDeletion(pending) }
+        } message: { pending in
+            Text("This permanently removes \(pending.rows.count == 1 ? "it" : "them") from \(model.deviceName). It can’t be undone.")
+        }
+    }
+
+    private var deletionTitle: String {
+        let targets = model.pendingDeletion?.rows ?? []
+        return targets.count == 1 ? "Delete “\(targets[0].name)”?" : "Delete \(targets.count) items?"
+    }
+}
+
+private struct BrowserToolbar: ToolbarContent {
+    @Environment(BrowserModel.self) private var model
+
+    var body: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            ControlGroup {
+                Button { model.goBack() } label: { Label("Back", systemImage: "chevron.left") }
+                    .help("Go back")
+                    .disabled(!model.canGoBack)
+                Button { model.goForward() } label: { Label("Forward", systemImage: "chevron.right") }
+                    .help("Go forward")
+                    .disabled(!model.canGoForward)
+            }
+            .controlGroupStyle(.navigation)
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button { model.beginNewFolder() } label: { Label("New Folder", systemImage: "folder.badge.plus") }
+                .help("Create a folder on the device")
+                .disabled(!model.canModify)
+            Button { model.chooseFilesToUpload() } label: { Label("Copy to Device", systemImage: "arrow.up.doc") }
+                .help("Copy files from your Mac into this folder")
+                .disabled(!model.canModify)
+            Button { model.copySelectionToMac() } label: { Label("Copy to Mac", systemImage: "arrow.down.doc") }
+                .help("Copy the selected items to your Mac")
+                .disabled(!model.canCopy)
+            Button { model.requestDeletion() } label: { Label("Delete", systemImage: "trash") }
+                .help("Delete the selected items from the device")
+                .disabled(!model.canDelete)
+        }
+    }
+}
+
+/// New Folder and Rename; the sheet stays open until the name is valid, so nothing typed is lost.
+private struct NameSheet: View {
+    @Environment(BrowserModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        let isRenaming = model.namePrompt?.row != nil
+        let problem = model.nameProblem
+        VStack(alignment: .leading, spacing: 10) {
+            Text(isRenaming ? "Rename" : "New Folder").font(.headline)
+            TextField("Name", text: $model.nameDraft)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { model.commitName() }
+            Text(problem ?? " ")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .lineLimit(2)
+                .accessibilityHidden(problem == nil)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { model.namePrompt = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button(isRenaming ? "Rename" : "Create") { model.commitName() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(problem != nil || !model.canModify)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+}
+
+// MARK: - Sidebar
+
+private struct Sidebar: View {
+    @Environment(BrowserModel.self) private var model
+
+    var body: some View {
+        List(selection: Binding(
+            get: { model.location?.storageID },
+            set: { id in
+                if let storage = model.storages.first(where: { $0.id == id }), id != model.location?.storageID {
+                    model.open(storage: storage)
+                }
+            })) {
+            Section {
+                ForEach(model.storages) { StorageRow(storage: $0).tag($0.id) }
+            } header: {
+                HStack {
+                    Text(model.deviceName)
+                    Spacer()
+                    Button { model.eject() } label: { Image(systemName: "eject") }
+                        .buttonStyle(.borderless)
+                        .help("Eject \(model.deviceName) so another app can use it")
+                        .accessibilityLabel("Eject")
+                        .disabled(model.transfer != nil)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+}
+
+private struct StorageRow: View {
+    let storage: MTPStorage
+
+    private var used: Double {
+        storage.capacity == 0 ? 0 : Double(storage.capacity - storage.freeSpace) / Double(storage.capacity)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: storage.symbolName)
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(storage.displayName + (storage.isReadOnly ? " (read-only)" : "")).lineLimit(1)
+                if storage.capacity > 0 {
+                    ProgressView(value: used)
+                        .controlSize(.mini)
+                        .accessibilityLabel("Space used")
+                        .tint(used > 0.9 ? .red : .accentColor)
+                    Text("\(byteCount(storage.freeSpace)) free of \(byteCount(storage.capacity))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - File table
+
+private struct FileTable: View {
+    @Environment(BrowserModel.self) private var model
+    @State private var isDropTarget = false
+
+    var body: some View {
+        @Bindable var model = model
+        Table(of: FileRow.self, selection: $model.selection, sortOrder: $model.sortOrder) {
+            TableColumn("Name", value: \.name, comparator: .localizedStandard) { row in
+                HStack(spacing: 6) {
+                    FileIcon(type: row.type).frame(width: 16, height: 16).accessibilityHidden(true)
+                    Text(row.name).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            .width(min: 180, ideal: 360)
+            TableColumn("Date Modified", value: \.modified) { row in
+                Text(row.object.modified?.formatted(date: .abbreviated, time: .shortened) ?? "--")
+                    .foregroundStyle(.secondary)
+            }
+            .width(min: 120, ideal: 170)
+            TableColumn("Size", value: \.size) { row in
+                Text(row.isFolder ? "--" : byteCount(row.size))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .width(min: 60, ideal: 80)
+            TableColumn("Kind", value: \.kind) { row in
+                Text(row.kind).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .width(min: 80, ideal: 140)
+        } rows: {
+            ForEach(model.visibleRows) { row in
+                if !row.isFolder {
+                    TableRow(row).draggable(DeviceFileDrag(object: row.object, model: model))
+                } else {
+                    TableRow(row)
+                }
+            }
+        }
+        .contextMenu(forSelectionType: UInt32.self) { ids in
+            let targets = model.rows(for: ids)
+            if targets.isEmpty {
+                Button("New Folder") { model.beginNewFolder() }.disabled(!model.canModify)
+                Button("Copy Files to Device…") { model.chooseFilesToUpload() }.disabled(!model.canModify)
+                Divider()
+                Button("Reload") { model.reload() }
+            }
+            if targets.count == 1, let row = targets.first {
+                Button(row.isFolder ? "Open" : "Open with Default App") { model.open(row) }
+                Button("Rename…") {
+                    model.selection = ids
+                    model.beginRename()
+                }
+                .disabled(!model.canModify)
+                Divider()
+            }
+            if !targets.isEmpty {
+                Button("Copy \(targets.count == 1 ? "" : "\(targets.count) Items ")to Mac…") {
+                    model.selection = ids
+                    model.copySelectionToMac()
+                }
+                .disabled(model.transfer != nil)
+                Button(targets.count == 1 ? "Copy Name" : "Copy Names") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(targets.map(\.name).joined(separator: "\n"), forType: .string)
+                }
+                Divider()
+                Button("Delete…", role: .destructive) {
+                    model.selection = ids
+                    model.requestDeletion()
+                }
+                .disabled(!model.canModify)
+            }
+        } primaryAction: { ids in
+            if let row = model.rows(for: ids).first, ids.count == 1 { model.open(row) }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard model.canModify else { return false }
+            model.upload(urls)
+            return true
+        } isTargeted: { isDropTarget = $0 && model.canModify }
+        .overlay {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 3).padding(2)
+            }
+        }
+        .overlay { emptyState }
+    }
+
+    @ViewBuilder private var emptyState: some View {
+        if model.isLoading && model.rows.isEmpty {
+            ProgressView()
+        } else if let error = model.listError {
+            ContentUnavailableView {
+                Label("Couldn’t open this folder", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(error)
+            } actions: {
+                Button("Try Again") { model.reload() }
+            }
+        } else if !model.isLoading && model.visibleRows.isEmpty {
+            if !model.searchText.isEmpty {
+                ContentUnavailableView.search(text: model.searchText)
+            } else if model.rows.isEmpty {
+                ContentUnavailableView("Empty folder", systemImage: "folder",
+                                       description: model.canModify ? Text("Drop files here to copy them to the device.") : nil)
+            } else {
+                ContentUnavailableView("Only hidden files", systemImage: "eye.slash",
+                                       description: Text("Choose View › Show Hidden Files (⇧⌘.) to see them."))
+            }
+        }
+    }
+}
+
+/// Dragging a device file to Finder copies it from the device on drop.
+private struct DeviceFileDrag: Transferable {
+    let object: MTPObject
+    let model: BrowserModel
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .data) { drag in
+            SentTransferredFile(try await drag.model.exportForDrag(drag.object))
+        }
+        .suggestedFileName { $0.object.name }
+    }
+}
+
+private struct FileIcon: View {
+    let type: UTType
+    @MainActor private static var cache: [UTType: NSImage] = [:]
+
+    var body: some View {
+        Image(nsImage: Self.icon(for: type)).resizable().interpolation(.high)
+    }
+
+    @MainActor private static func icon(for type: UTType) -> NSImage {
+        if let cached = cache[type] { return cached }
+        let image = NSWorkspace.shared.icon(for: type)
+        cache[type] = image
+        return image
+    }
+}
+
+// MARK: - Path bar & transfer panel
+
+private struct PathBar: View {
+    @Environment(BrowserModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: model.currentStorage?.symbolName ?? "internaldrive")
+                .foregroundStyle(.secondary)
+                .imageScale(.small)
+            if let path = model.location?.path {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(Array(path.enumerated()), id: \.offset) { index, crumb in
+                            if index > 0 {
+                                Image(systemName: "chevron.compact.right").foregroundStyle(.tertiary).accessibilityHidden(true)
+                            }
+                            Button(crumb.name) { model.go(toCrumbAt: index) }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(index == path.count - 1 ? .primary : .secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            Spacer(minLength: 12)
+            if model.isLoading && !model.rows.isEmpty {
+                ProgressView().controlSize(.mini)
+            }
+            Text(model.statusText).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .font(.callout)
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+        .background(.bar)
+    }
+}
+
+private struct TransferPanel: View {
+    @Environment(BrowserModel.self) private var model
+    let transfer: Transfer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(transfer.title).font(.headline).lineLimit(1)
+                Spacer()
+                Button("Cancel") { model.cancelTransfer() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(transfer.cancelRequested)
+            }
+            Group {
+                if let fraction = transfer.fraction {
+                    ProgressView(value: fraction)
+                } else {
+                    ProgressView().progressViewStyle(.linear)
+                }
+            }
+            .accessibilityLabel(transfer.title)
+            HStack {
+                Text(transfer.cancelRequested ? "Cancelling…" : transfer.detail)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                if transfer.totalBytes > 0 {
+                    Text("\(byteCount(transfer.completedBytes)) of \(byteCount(transfer.totalBytes))")
+                        .monospacedDigit()
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(width: 420)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
+    }
+}
