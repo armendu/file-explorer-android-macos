@@ -51,6 +51,15 @@ struct Transfer {
     var completedSteps = 0
     var totalSteps = 0
     var cancelRequested = false
+    /// When the steps began, after any folder scanning, so speed isn't diluted by the scan.
+    var started: Date?
+
+    /// Bytes per second so far; nil until there's enough to go on, so the first guess isn't wild.
+    func rate(at now: Date) -> Double? {
+        guard let started, completedBytes > 0 else { return nil }
+        let elapsed = now.timeIntervalSince(started)
+        return elapsed >= 2 ? Double(completedBytes) / elapsed : nil
+    }
 
     /// By bytes when there are any, otherwise by steps (deletes); nil while preparing.
     var fraction: Double? {
@@ -541,6 +550,7 @@ final class BrowserModel {
     func runSteps(_ steps: [TransferStep]) async throws {
         transfer?.totalBytes = steps.reduce(0) { $0 + $1.bytes }
         transfer?.totalSteps = steps.count
+        transfer?.started = Date()
         var done: UInt64 = 0
         for (index, step) in steps.enumerated() {
             if transfer?.cancelRequested != false { throw MTPError.cancelled }

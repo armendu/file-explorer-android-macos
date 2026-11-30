@@ -27,6 +27,9 @@ ACTUAL_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" 
 [ "$ACTUAL_VERSION" = "$EXPECTED_VERSION" ] \
     || fail "version is '$ACTUAL_VERSION', expected VERSION '$EXPECTED_VERSION'"
 
+# Without it the Dock, Finder and About show a blank app.
+[ -s "$APP/Contents/Resources/AppIcon.icns" ] || fail "no AppIcon.icns in Contents/Resources"
+
 # Apple silicon won't run unsigned code at all; ad hoc is enough.
 codesign --verify --strict "$APP" 2>/dev/null || fail "code signature doesn't verify"
 

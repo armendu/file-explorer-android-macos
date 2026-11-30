@@ -81,6 +81,7 @@ make test      # unit tests, against FakeDevice; no phone needed
 make probe     # round-trip check against the connected device (writes, then deletes, a scratch folder)
 make run       # Release build, then launch it (quits a running copy first)
 make bump      # raise VERSION, once per pull request (PART=minor|major)
+make icon      # redraw Assets/AppIcon.icns from Scripts/make_icon.swift
 ```
 
 ## Layout
@@ -92,6 +93,7 @@ Sources/
   AndroidExplorer/  the app: BrowserModel (@MainActor, all state), views, App (menus, quit guard)
   mtp-probe/        command-line end-to-end check against a real device
 Tests/MTPKitTests/  Swift Testing; FakeDevice is an MTP device in memory behind MTPTransport
+Assets/            Logo.svg and the AppIcon.icns drawn from the same geometry by make_icon.swift
 Scripts/            app bundle, DMG and their checks
 ```
 

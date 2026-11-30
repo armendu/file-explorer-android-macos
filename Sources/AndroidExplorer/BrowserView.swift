@@ -126,7 +126,7 @@ private struct Sidebar: View {
                 ForEach(model.storages) { StorageRow(storage: $0).tag($0.id) }
             } header: {
                 HStack {
-                    Text(model.deviceName)
+                    Label(model.deviceName, systemImage: "smartphone")
                     Spacer()
                     Button { model.eject() } label: { Image(systemName: "eject") }
                         .buttonStyle(.borderless)
@@ -159,7 +159,8 @@ private struct StorageRow: View {
                     ProgressView(value: used)
                         .controlSize(.mini)
                         .accessibilityLabel("Space used")
-                        .tint(used > 0.9 ? .red : .accentColor)
+                        // Nearly full is a warning, not an error; the words below say the same.
+                        .tint(used > 0.9 ? .orange : .accentColor)
                     Text("\(byteCount(storage.freeSpace)) free of \(byteCount(storage.capacity))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -189,12 +190,14 @@ private struct FileTable: View {
             }
             .width(min: 180, ideal: 360)
             TableColumn("Date Modified", value: \.modified) { row in
-                Text(row.object.modified?.formatted(date: .abbreviated, time: .shortened) ?? "--")
+                Text(row.object.modified.map(Self.dateFormatter.string(from:)) ?? "--")
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .width(min: 120, ideal: 170)
             TableColumn("Size", value: \.size) { row in
                 Text(row.isFolder ? "--" : byteCount(row.size))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -256,15 +259,37 @@ private struct FileTable: View {
         } isTargeted: { isDropTarget = $0 && model.canModify }
         .overlay {
             if isDropTarget {
-                RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 3).padding(2)
+                // Names the folder the files will land in, so the target isn't a guess.
+                ZStack(alignment: .bottom) {
+                    RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.06))
+                    RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 3)
+                    Text("Copy to “\(model.location?.path.last?.name ?? model.deviceName)”")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor, in: Capsule())
+                        .padding(.bottom, 14)
+                }
+                .padding(2)
+                .allowsHitTesting(false)
             }
         }
         .overlay { emptyState }
     }
 
+    /// Finder's dates: "Today at 14:03", then the date.
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        formatter.doesRelativeDateFormatting = true
+        return formatter
+    }()
+
     @ViewBuilder private var emptyState: some View {
         if model.isLoading && model.rows.isEmpty {
-            ProgressView()
+            ProgressView("Loading…").controlSize(.small)
         } else if let error = model.listError {
             ContentUnavailableView {
                 Label("Couldn’t open this folder", systemImage: "exclamationmark.triangle")
@@ -278,7 +303,8 @@ private struct FileTable: View {
                 ContentUnavailableView.search(text: model.searchText)
             } else if model.rows.isEmpty {
                 ContentUnavailableView("Empty folder", systemImage: "folder",
-                                       description: model.canModify ? Text("Drop files here to copy them to the device.") : nil)
+                                       description: model.canModify
+                                           ? Text("Drop files here, or choose File › Copy Files to Device… (⌘U).") : nil)
             } else {
                 ContentUnavailableView("Only hidden files", systemImage: "eye.slash",
                                        description: Text("Choose View › Show Hidden Files (⇧⌘.) to see them."))
@@ -361,7 +387,7 @@ private struct TransferPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(transfer.title).font(.headline).lineLimit(1)
+                Text(transfer.title).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 Button("Cancel") { model.cancelTransfer() }
                     .keyboardShortcut(.cancelAction)
@@ -381,8 +407,7 @@ private struct TransferPanel: View {
                     .truncationMode(.middle)
                 Spacer()
                 if transfer.totalBytes > 0 {
-                    Text("\(byteCount(transfer.completedBytes)) of \(byteCount(transfer.totalBytes))")
-                        .monospacedDigit()
+                    Text(amounts).monospacedDigit().lineLimit(1).layoutPriority(1)
                 }
             }
             .font(.caption)
@@ -392,5 +417,20 @@ private struct TransferPanel: View {
         .frame(width: 420)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
+    }
+
+    /// "1.2 GB of 3.4 GB · 28 MB/s · About 1 min left" once there's a speed to go on.
+    private var amounts: String {
+        var parts = ["\(byteCount(transfer.completedBytes)) of \(byteCount(transfer.totalBytes))"]
+        if !transfer.cancelRequested, let rate = transfer.rate(at: .now), rate > 0 {
+            parts.append("\(byteCount(UInt64(rate)))/s")
+            let remaining = Double(transfer.totalBytes - min(transfer.completedBytes, transfer.totalBytes)) / rate
+            if remaining >= 1 {
+                let left = Duration.seconds(remaining.rounded(.up))
+                    .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 1))
+                parts.append("About \(left) left")
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 }

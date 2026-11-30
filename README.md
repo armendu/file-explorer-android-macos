@@ -1,3 +1,5 @@
+<p align="center"><img src="Assets/Logo.svg" width="128" height="128" alt=""></p>
+
 # Android Explorer
 
 Browse an Android phone or tablet from your Mac over a USB cable, the way Windows does. No

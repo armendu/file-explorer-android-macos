@@ -5,6 +5,14 @@ people who use the app.
 
 ## 0.1.1 (2026-11-30)
 
+* Android Explorer has an icon: a phone on a USB cable with a folder on its screen, in the
+  Dock, Finder and About.
+* The window you see before a phone is connected shows three numbered steps for getting it
+  to share its files, and says it's already looking for one.
+* Copying shows its speed and roughly how long is left.
+* Dragging files over the window names the folder they'll be copied to.
+* Dates read like Finder's (“Today at 14:03”), and a storage that's nearly full shows an
+  orange bar rather than a red one.
 * Safari web archives (`.webarchive`) from the phone are shown in Finder instead of opened,
   since they can run scripts.
 * Files copied from the phone are marked as downloads as soon as copying starts, so one left

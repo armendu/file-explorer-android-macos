@@ -1,3 +1,4 @@
+import AppKit
 import MTPKit
 import SwiftUI
 
@@ -11,10 +12,7 @@ struct ContentView: View {
             case .connected:
                 BrowserView()
             case .waiting:
-                StatusScreen(
-                    symbol: "cable.connector",
-                    title: "Connect an Android device",
-                    message: "Plug in your phone or tablet with a USB cable, unlock it, then tap the “Charging this device via USB” notification and choose File transfer.")
+                WelcomeScreen()
             case .connecting(let name):
                 StatusScreen(symbol: "cable.connector", title: "Connecting to \(name)…", message: nil, showsSpinner: true)
             case .locked:
@@ -30,6 +28,9 @@ struct ContentView: View {
                 StatusScreen(symbol: "eject", title: "\(name) was ejected",
                              message: "You can unplug it now, or use it with another app.") {
                     Button("Connect Again") { model.connectAgain() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .padding(.top, 6)
                 }
             }
         }
@@ -60,7 +61,9 @@ struct StatusScreen<Actions: View>: View {
             Image(systemName: symbol)
                 .font(.system(size: 52, weight: .light))
                 .foregroundStyle(.secondary)
+                .symbolEffect(.pulse, isActive: showsSpinner)
                 .padding(.bottom, 4)
+                .accessibilityHidden(true)
             Text(title).font(.title2.weight(.semibold))
             if let message {
                 Text(message)
@@ -70,6 +73,53 @@ struct StatusScreen<Actions: View>: View {
             }
             if showsSpinner { ProgressView().controlSize(.small).padding(.top, 4) }
             actions
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The README's "Connecting a phone" as numbered steps, so the window and the release page agree.
+private struct WelcomeScreen: View {
+    private static let steps: [(symbol: String, text: LocalizedStringKey)] = [
+        ("cable.connector", "Connect it with a USB cable and unlock it."),
+        ("hand.tap", "Tap the “Charging this device via USB” notification and choose **File transfer**."),
+        ("xmark.app", "Quit Android File Transfer, OpenMTP or Image Capture if they’re open."),
+    ]
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable()
+                .frame(width: 96, height: 96)
+                .accessibilityHidden(true)
+            Text("Connect an Android device").font(.title2.weight(.semibold))
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(Self.steps.enumerated()), id: \.offset) { index, step in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("\(index + 1)")
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                            .frame(width: 20, height: 20)
+                            .background(.quaternary, in: Circle())
+                            .accessibilityHidden(true)
+                        Image(systemName: step.symbol)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22)
+                            .accessibilityHidden(true)
+                        Text(step.text).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .frame(maxWidth: 420, alignment: .leading)
+            .padding(.top, 6)
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Looking for devices…").foregroundStyle(.secondary)
+            }
+            .font(.callout)
+            .padding(.top, 10)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
