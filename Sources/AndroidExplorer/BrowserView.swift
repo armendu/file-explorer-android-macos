@@ -13,19 +13,16 @@ struct BrowserView: View {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
         } detail: {
-            VStack(spacing: 0) {
-                FileTable()
-                Divider()
-                PathBar()
-            }
-            .overlay(alignment: .bottom) {
-                if let transfer = model.transfer {
-                    TransferPanel(transfer: transfer)
-                        .padding(.bottom, 44)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+            FileTable()
+                .bottomBar { PathBar() }
+                .overlay(alignment: .bottom) {
+                    if let transfer = model.transfer {
+                        TransferPanel(transfer: transfer)
+                            .padding(.bottom, 44)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
-            }
-            .animation(.snappy, value: model.transfer != nil)
+                .animation(.snappy, value: model.transfer != nil)
         }
         .navigationTitle(model.location?.path.last?.name ?? model.deviceName)
         .navigationSubtitle(model.deviceName)
@@ -61,16 +58,23 @@ private struct BrowserToolbar: ToolbarContent {
             }
             .controlGroupStyle(.navigation)
         }
+        // Glass groups, Finder-style: what adds to the device, what copies off it, then Delete apart.
         ToolbarItemGroup(placement: .primaryAction) {
             Button { model.beginNewFolder() } label: { Label("New Folder", systemImage: "folder.badge.plus") }
                 .help("Create a folder on the device")
                 .disabled(!model.canModify)
-            Button { model.chooseFilesToUpload() } label: { Label("Copy to Device", systemImage: "arrow.up.doc") }
+            Button { model.chooseFilesToUpload() } label: { Label("Copy to Device", systemImage: "square.and.arrow.up") }
                 .help("Copy files from your Mac into this folder")
                 .disabled(!model.canModify)
-            Button { model.copySelectionToMac() } label: { Label("Copy to Mac", systemImage: "arrow.down.doc") }
+        }
+        if #available(macOS 26, *) { ToolbarSpacer(.fixed, placement: .primaryAction) }
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button { model.copySelectionToMac() } label: { Label("Copy to Mac", systemImage: "square.and.arrow.down") }
                 .help("Copy the selected items to your Mac")
                 .disabled(!model.canCopy)
+        }
+        if #available(macOS 26, *) { ToolbarSpacer(.fixed, placement: .primaryAction) }
+        ToolbarItemGroup(placement: .primaryAction) {
             Button { model.requestDeletion() } label: { Label("Delete", systemImage: "trash") }
                 .help("Delete the selected items from the device")
                 .disabled(!model.canDelete)
@@ -270,10 +274,9 @@ private struct FileTable: View {
                         .fontWeight(.semibold)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 5)
-                        .background(.regularMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.accentColor, lineWidth: 1.5))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .glassCapsule()
                         .padding(.horizontal, 24)
                         .padding(.bottom, 14)
                 }
@@ -387,8 +390,7 @@ private struct PathBar: View {
         }
         .font(.callout)
         .padding(.horizontal, 12)
-        .frame(height: 28)
-        .background(.bar)
+        .frame(height: 30)
     }
 }
 
@@ -425,10 +427,9 @@ private struct TransferPanel: View {
             .font(.caption)
             .foregroundStyle(.secondary)
         }
-        .padding(14)
+        .padding(16)
         .frame(width: 420)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
+        .glassPanel(cornerRadius: 22)
     }
 
     /// "1.2 GB of 3.4 GB · 28 MB/s · About 1 min left" once there's a speed to go on.

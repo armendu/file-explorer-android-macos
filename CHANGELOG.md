@@ -7,6 +7,8 @@ people who use the app.
 
 * Android Explorer has an icon: a phone on a USB cable with a folder on its screen, in the
   Dock, Finder and About.
+* On macOS 26 and later the window uses Liquid Glass: a floating sidebar, a toolbar the files
+  scroll under, and glass for the copy progress and the drop label.
 * The window you see before a phone is connected shows three numbered steps for getting it
   to share its files, and says it's already looking for one.
 * A phone that's plugged in but set to webcam, USB tethering, MIDI or charging only is named

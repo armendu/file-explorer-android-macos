@@ -28,7 +28,7 @@ struct ContentView: View {
                 StatusScreen(symbol: "eject", title: "\(name) was ejected",
                              message: "You can unplug it now, or use it with another app.") {
                     Button("Connect Again") { model.connectAgain() }
-                        .buttonStyle(.borderedProminent)
+                        .prominentButtonStyle()
                         .controlSize(.large)
                         .padding(.top, 6)
                 }
