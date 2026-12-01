@@ -474,3 +474,64 @@ func waitUntil(_ condition: () -> Bool) async throws {
         #expect(Set(fake.objects.values.map(\.name)) == ["Caf\u{E9}.txt", "cafe\u{301} 2.txt"])
     }
 }
+
+@MainActor @Suite struct QuickLookTests {
+    private func downloads(_ fake: FakeDevice) -> Int { fake.commands.filter { $0.op == MTP.Op.getObject }.count }
+
+    @Test func previewCopiesTheFileOnceAndClosesOnToggle() async throws {
+        let fake = FakeDevice()
+        let id = fake.add(.init(parent: 0, name: "p.jpg", data: Data("jpg".utf8)))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [id]
+        model.togglePreview()
+        try await waitUntil { model.previewURL != nil }
+        let url = try #require(model.previewURL)
+        #expect(try Data(contentsOf: url) == Data("jpg".utf8))
+        #expect(url.lastPathComponent == "p.jpg")
+
+        model.togglePreview()
+        #expect(model.previewURL == nil)
+        model.togglePreview()
+        try await waitUntil { model.previewURL != nil }
+        #expect(model.previewURL == url)
+        #expect(downloads(fake) == 1)
+    }
+
+    @Test func previewFollowsTheSelection() async throws {
+        let fake = FakeDevice()
+        let a = fake.add(.init(parent: 0, name: "a.txt", data: Data("a".utf8)))
+        let b = fake.add(.init(parent: 0, name: "b.txt", data: Data("b".utf8)))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [a]
+        model.previewSelection()
+        try await waitUntil { model.previewURL?.lastPathComponent == "a.txt" }
+        model.selection = [b]
+        model.previewSelection()
+        try await waitUntil { model.previewURL?.lastPathComponent == "b.txt" }
+        #expect(try Data(contentsOf: #require(model.previewURL)) == Data("b".utf8))
+    }
+
+    @Test func foldersAreNotPreviewed() async throws {
+        let fake = FakeDevice()
+        let folder = fake.add(.init(parent: 0, name: "DCIM", isFolder: true))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [folder]
+        #expect(!model.canPreview)
+        model.togglePreview()
+        #expect(model.transfer == nil && model.previewURL == nil)
+    }
+
+    @Test func closingWhileCopyingCancelsTheCopy() async throws {
+        let fake = FakeDevice()
+        let id = fake.add(.init(parent: 0, name: "big.mov", data: Data(count: 200_000)))
+        let (model, _) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        model.selection = [id]
+        model.togglePreview()
+        try await waitUntil { model.transfer != nil }
+        model.togglePreview()
+        try await waitUntil { model.transfer == nil }
+        #expect(model.previewURL == nil)
+        #expect(model.alert == nil)
+    }
+}

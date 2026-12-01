@@ -154,7 +154,9 @@ them unique per folder before anything is sent.
 
 **Opening a file never runs code.** `FileRow.opensDirectly` is an allowlist: images, audio and
 video, PDF, plain and rich text, documents and JSON open in their app, unless they also conform
-to script, executable, SVG or HTML. Everything else is revealed in Finder instead.
+to script, executable, SVG or HTML. Everything else is revealed in Finder instead. Quick Look
+(Space) previews any file: it renders in the system's sandboxed preview extensions and never runs
+it, the same as previewing a download in Finder.
 
 **Callbacks can outlive the device they came from.** Results are checked against the device
 they were started on (`pending.device === device`, `!Task.isCancelled`), so a listing from a

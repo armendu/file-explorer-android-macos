@@ -15,6 +15,8 @@ people who use the app.
   to share its files, and says it's already looking for one.
 * A phone that's plugged in but set to webcam, USB tethering, MIDI or charging only is named
   on the welcome screen, with the one setting to change.
+* Press Space (or ⌘Y) to preview a file in Quick Look, as in Finder. The preview follows the
+  selection while it's open, and a file you've already previewed opens instantly.
 * Copying shows its speed and roughly how long is left.
 * Dragging files over the window names the folder they'll be copied to.
 * Dates read like Finder's (“Today at 14:03”), and a storage that's nearly full shows an

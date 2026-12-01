@@ -20,6 +20,9 @@ struct AndroidExplorerApp: App {
                     .disabled(!model.canModify)
                 Button("Rename…") { model.beginRename() }
                     .disabled(!model.canModify || model.selectedRows.count != 1)
+                Button("Quick Look") { model.togglePreview() }
+                    .keyboardShortcut("y", modifiers: .command)
+                    .disabled(!model.canPreview && model.previewURL == nil)
                 Divider()
                 Button("Copy Files to Device…") { model.chooseFilesToUpload() }
                     .keyboardShortcut("u", modifiers: .command)

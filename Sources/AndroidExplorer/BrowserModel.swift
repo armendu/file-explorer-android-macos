@@ -142,6 +142,14 @@ final class BrowserModel {
     var showHiddenFiles = false { didSet { updateVisibleRows() } }
 
     private(set) var transfer: Transfer?
+    /// The local copy Quick Look is showing; nil closes the panel.
+    private(set) var previewURL: URL?
+    /// The file the preview should show next, while its copy is on its way.
+    private var previewWanted: MTPObject?
+    private var previewLoading: UInt32?
+    private var previewLoader: Task<Void, Never>?
+    /// Copies already made this session, so arrowing back to a file doesn't fetch it again.
+    private var previewCopies: [String: URL] = [:]
     var alert: AlertMessage?
     var pendingDeletion: PendingDeletion?
     var namePrompt: NamePrompt?
@@ -172,6 +180,7 @@ final class BrowserModel {
     var canGoForward: Bool { !forwardStack.isEmpty }
     var canGoUp: Bool { (location?.path.count ?? 0) > 1 }
     var selectedRows: [FileRow] { rows(for: selection) }
+    var canPreview: Bool { device != nil && selectedRows.contains { !$0.isFolder } }
     var canCopy: Bool { !selectedRows.isEmpty && transfer == nil }
     var canModify: Bool { location != nil && currentStorage?.isReadOnly == false && transfer == nil }
     var canDelete: Bool { canModify && !selectedRows.isEmpty }
@@ -280,6 +289,9 @@ final class BrowserModel {
         forwardStack = []
         listError = nil
         pendingDeletion = nil
+        previewURL = nil
+        previewWanted = nil
+        previewCopies = [:]
         namePrompt = nil
         loadTask?.cancel()
         isLoading = false
@@ -397,6 +409,65 @@ final class BrowserModel {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
                 alert = AlertMessage(title: "“\(row.name)” wasn’t opened",
                                      message: "Files of this kind can run code, so it’s shown in Finder instead.")
+            }
+        }
+    }
+
+    // MARK: Quick Look
+
+    /// Space: preview the selected file, or close the preview.
+    func togglePreview() {
+        if previewURL != nil || previewWanted != nil { closePreview() } else { previewSelection() }
+    }
+
+    func closePreview() {
+        previewURL = nil
+        previewWanted = nil
+        if previewLoading != nil { cancelTransfer() }
+    }
+
+    /// Shows the first selected file in Quick Look, which renders it in its own sandboxed process
+    /// without running it. The file is copied to the Mac first; a newer selection cancels the copy
+    /// of an older one, so arrowing through a folder doesn't queue up every file.
+    func previewSelection() {
+        guard let object = selectedRows.first(where: { !$0.isFolder })?.object else { return }
+        previewWanted = object
+        if previewLoader == nil {
+            previewLoader = Task { await loadPreviews() }
+        } else if let loading = previewLoading, loading != object.id {
+            cancelTransfer()
+        }
+    }
+
+    private func loadPreviews() async {
+        defer { previewLoader = nil }
+        while let object = previewWanted, let device {
+            let key = "\(object.id) \(object.size) \(object.modified?.timeIntervalSince1970 ?? -1)"
+            if let url = previewCopies[key], FileManager.default.fileExists(atPath: url.path) {
+                previewWanted = nil
+                previewURL = url
+                continue
+            }
+            previewLoading = object.id
+            defer { previewLoading = nil }
+            do {
+                let url = try await withTransfer("Previewing “\(object.name)”") { try await downloadToTemporaryFile(object) }
+                guard self.device === device else { return }
+                previewCopies[key] = url
+                if previewWanted?.id == object.id {
+                    previewWanted = nil
+                    previewURL = url
+                }
+            } catch MTPError.cancelled {
+                // Superseded by another file, in which case the loop moves on; otherwise closed or cancelled.
+                if previewWanted?.id == object.id { previewWanted = nil }
+            } catch MTPError.transferInProgress {
+                previewWanted = nil
+                NSSound.beep()
+            } catch {
+                guard self.device === device else { return }
+                previewWanted = nil
+                alert = AlertMessage(title: "“\(object.name)” can’t be previewed", message: error.localizedDescription)
             }
         }
     }

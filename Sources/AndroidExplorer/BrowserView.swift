@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import MTPKit
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -252,6 +253,16 @@ private struct FileTable: View {
                 }
             }
         }
+        // Space previews, as in Finder; while the preview is open it follows the selection.
+        .onKeyPress(.space) {
+            guard model.previewURL != nil || model.canPreview else { return .ignored }
+            model.togglePreview()
+            return .handled
+        }
+        .onChange(of: model.selection) {
+            if model.previewURL != nil { model.previewSelection() }
+        }
+        .quickLookPreview(Binding(get: { model.previewURL }, set: { if $0 == nil { model.closePreview() } }))
         .contextMenu(forSelectionType: UInt32.self) { ids in
             let targets = model.rows(for: ids)
             if targets.isEmpty {
@@ -262,6 +273,13 @@ private struct FileTable: View {
             }
             if targets.count == 1, let row = targets.first {
                 Button(row.isFolder ? "Open" : "Open with Default App") { model.open(row) }
+                if !row.isFolder {
+                    Button("Quick Look “\(row.name)”") {
+                        model.selection = ids
+                        model.previewSelection()
+                    }
+                    .disabled(model.transfer != nil)
+                }
                 Button("Rename…") {
                     model.selection = ids
                     model.beginRename()
