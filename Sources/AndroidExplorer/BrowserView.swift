@@ -193,11 +193,7 @@ private struct StorageRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(storage.displayName + (storage.isReadOnly ? " (read-only)" : "")).lineLimit(1)
                 if storage.capacity > 0 {
-                    ProgressView(value: used)
-                        .controlSize(.mini)
-                        .accessibilityLabel("Space used")
-                        // Nearly full is a warning, not an error; the words below say the same.
-                        .tint(used > 0.9 ? .orange : prominence == .increased ? .white : .accentColor)
+                    usageBar
                     Text("\(byteCount(storage.freeSpace)) free of \(byteCount(storage.capacity))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -207,6 +203,27 @@ private struct StorageRow: View {
         }
         .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
+    }
+
+    /// Drawn rather than a ProgressView: on a selected row macOS paints the native bar in the
+    /// highlight's own blue, so the fill disappeared.
+    private var usageBar: some View {
+        let selected = prominence == .increased
+        // Nearly full is a warning, not an error; the words below say the same.
+        let fill: Color = used > 0.9 ? .orange : selected ? .white : .accentColor
+        return Capsule()
+            .fill(selected ? AnyShapeStyle(.white.opacity(0.3)) : AnyShapeStyle(.quaternary))
+            .overlay(alignment: .leading) {
+                GeometryReader { proxy in
+                    Capsule()
+                        .fill(fill)
+                        .frame(width: max(proxy.size.height, proxy.size.width * min(max(used, 0), 1)))
+                }
+            }
+            .frame(height: 4)
+            .accessibilityElement()
+            .accessibilityLabel("Space used")
+            .accessibilityValue(Text(used, format: .percent.precision(.fractionLength(0))))
     }
 }
 
