@@ -12,7 +12,7 @@ struct ContentView: View {
             case .connected:
                 BrowserView()
             case .waiting:
-                WelcomeScreen()
+                WelcomeScreen(unshared: model.unshared)
             case .connecting(let name):
                 StatusScreen(symbol: "cable.connector", title: "Connecting to \(name)…", message: nil, showsSpinner: true)
             case .locked:
@@ -81,6 +81,8 @@ struct StatusScreen<Actions: View>: View {
 
 /// The README's "Connecting a phone" as numbered steps; change both together.
 private struct WelcomeScreen: View {
+    let unshared: UnsharedAndroid?
+
     private static let steps: [(symbol: String, text: LocalizedStringKey)] = [
         ("cable.connector", "Connect it with a USB cable and unlock it."),
         ("hand.tap", "In the USB notification, choose **File transfer**."),
@@ -93,40 +95,67 @@ private struct WelcomeScreen: View {
                 .resizable()
                 .frame(width: 96, height: 96)
                 .accessibilityHidden(true)
-            Text("Connect an Android device")
-                .font(.title2.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(Array(Self.steps.enumerated()), id: \.offset) { index, step in
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("\(index + 1)")
-                            .font(.caption.weight(.semibold))
-                            .monospacedDigit()
-                            .frame(width: 20, height: 20)
-                            .background(.quaternary, in: Circle())
-                            .accessibilityHidden(true)
-                        Image(systemName: step.symbol)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22)
-                            .accessibilityHidden(true)
-                        Text(step.text).fixedSize(horizontal: false, vertical: true)
-                    }
-                    // The number is drawn in a circle, so VoiceOver would otherwise skip it.
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(Text("Step \(index + 1): ") + Text(step.text))
-                }
+            if let unshared {
+                // Plugged in but in another USB mode: say which, and the one thing to change.
+                Text("\(unshared.productName) isn’t sharing its files")
+                    .font(.title2.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(Text(Self.describe(unshared.mode))) To browse its files, unlock it, tap the USB notification and choose **File transfer**.")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: 420)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Connect an Android device")
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                steps
             }
-            .frame(maxWidth: 420, alignment: .leading)
-            .padding(.top, 6)
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("Looking for devices…").foregroundStyle(.secondary)
+                Text(unshared == nil ? "Looking for devices…" : "Waiting for File transfer…").foregroundStyle(.secondary)
             }
             .font(.callout)
             .padding(.top, 10)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.default, value: unshared)
+    }
+
+    private static func describe(_ mode: UnsharedAndroid.Mode) -> LocalizedStringKey {
+        switch mode {
+        case .webcam: "It’s connected as a webcam."
+        case .tethering: "It’s connected for USB tethering."
+        case .midi: "It’s connected as a MIDI device."
+        case .noDataTransfer: "It’s connected for charging only."
+        }
+    }
+
+    private var steps: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(Self.steps.enumerated()), id: \.offset) { index, step in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text("\(index + 1)")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .frame(width: 20, height: 20)
+                        .background(.quaternary, in: Circle())
+                        .accessibilityHidden(true)
+                    Image(systemName: step.symbol)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22)
+                        .accessibilityHidden(true)
+                    Text(step.text).fixedSize(horizontal: false, vertical: true)
+                }
+                // The number is drawn in a circle, so VoiceOver would otherwise skip it.
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text("Step \(index + 1): ") + Text(step.text))
+            }
+        }
+        .frame(maxWidth: 420, alignment: .leading)
+        .padding(.top, 6)
     }
 }
 

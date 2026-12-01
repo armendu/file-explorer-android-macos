@@ -112,6 +112,9 @@ unplugged or the user asks.
 **Only interfaces named "MTP" are opened.** Matching every Still Image interface also matched
 iPhones and cameras, and the finder polls every 1.5 s, so it kept opening an iPhone that was
 only charging.
+An Android device in another USB mode (webcam, tethering, MIDI, charging with USB debugging
+on) is recognised from the registry by its ADB interface or Android's "Android Webcam" name,
+never opened, so the welcome screen can say to choose File transfer.
 
 **PTP transaction IDs start at 0 for OpenSession**, then count from 1 and skip `0xFFFFFFFF`.
 Replies from other transactions (a late answer to a cancelled one) are dropped by the parser.

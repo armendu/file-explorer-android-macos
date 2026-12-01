@@ -9,6 +9,8 @@ people who use the app.
   Dock, Finder and About.
 * The window you see before a phone is connected shows three numbered steps for getting it
   to share its files, and says it's already looking for one.
+* A phone that's plugged in but set to webcam, USB tethering, MIDI or charging only is named
+  on the welcome screen, with the one setting to change.
 * Copying shows its speed and roughly how long is left.
 * Dragging files over the window names the folder they'll be copied to.
 * Dates read like Finder's (“Today at 14:03”), and a storage that's nearly full shows an

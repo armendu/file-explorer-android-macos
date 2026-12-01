@@ -123,6 +123,8 @@ enum ConnectionState {
 final class BrowserModel {
     private(set) var state: ConnectionState = .waiting
     private(set) var device: MTPDevice?
+    /// An Android device plugged in without file transfer, shown while waiting.
+    private(set) var unshared: UnsharedAndroid?
     private(set) var storages: [MTPStorage] = []
 
     private(set) var location: Location?
@@ -198,6 +200,7 @@ final class BrowserModel {
         switch state {
         case .waiting, .failed:
             let candidates = MTPDeviceFinder.candidates()
+            unshared = candidates.isEmpty ? MTPDeviceFinder.unsharedAndroids().first : nil
             if candidates.isEmpty { state = .waiting } else { await connect(candidates) }
         case .ejected:
             if MTPDeviceFinder.candidates().isEmpty { state = .waiting }
