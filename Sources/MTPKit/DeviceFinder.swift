@@ -5,6 +5,8 @@ import IOKit
 public struct MTPCandidate: Sendable {
     public let id: UInt64
     public let productName: String
+    /// The process that has the interface open already, if another one does; opening it would fail.
+    public let holder: String?
 }
 
 /// An Android device attached in a USB mode with no file transfer, such as webcam or tethering.
@@ -40,9 +42,19 @@ public enum MTPDeviceFinder {
             guard interfaceName?.uppercased() == "MTP" else { continue }
             var id: UInt64 = 0
             IORegistryEntryGetRegistryEntryID(service, &id)
-            result.append(MTPCandidate(id: id, productName: FileName.sanitized(productName(of: service) ?? "Android device")))
+            result.append(MTPCandidate(id: id, productName: FileName.sanitized(productName(of: service) ?? "Android device"),
+                                       holder: holder(property(service, "UsbExclusiveOwner"))))
         }
         return result
+    }
+
+    /// The process name from macOS's "pid 59174, ptpcamerad", unless it's this process.
+    static func holder(_ owner: String?, ownPID: Int32 = ProcessInfo.processInfo.processIdentifier) -> String? {
+        guard let owner, let comma = owner.firstIndex(of: ",") else { return nil }
+        let pid = Int32(owner[..<comma].replacingOccurrences(of: "pid", with: "").trimmingCharacters(in: .whitespaces))
+        guard pid != ownPID else { return nil }
+        let raw = owner[owner.index(after: comma)...].trimmingCharacters(in: .whitespaces)
+        return raw.isEmpty ? nil : String(FileName.sanitized(raw).prefix(64))
     }
 
     /// Android devices attached without file transfer, so the welcome screen can say what to change.

@@ -115,6 +115,8 @@ enum ConnectionState {
     case locked
     case connected
     case failed(String)
+    /// Another process has the phone open; `by` is its name from the registry.
+    case held(device: String, by: String)
     case ejected(String)
 }
 
@@ -207,10 +209,18 @@ final class BrowserModel {
 
     private func tick() async {
         switch state {
-        case .waiting, .failed:
+        case .waiting, .failed, .held:
             let candidates = MTPDeviceFinder.candidates()
             unshared = candidates.isEmpty ? MTPDeviceFinder.unsharedAndroids().first : nil
-            if candidates.isEmpty { state = .waiting } else { await connect(candidates) }
+            // Opening one another process holds only fails, so say who has it instead of trying.
+            let free = candidates.filter { $0.holder == nil }
+            if !free.isEmpty {
+                await connect(free)
+            } else if let held = candidates.first, let holder = held.holder {
+                state = .held(device: held.productName, by: holder)
+            } else {
+                state = .waiting
+            }
         case .ejected:
             if MTPDeviceFinder.candidates().isEmpty { state = .waiting }
         case .locked:
@@ -221,7 +231,10 @@ final class BrowserModel {
     }
 
     private func connect(_ candidates: [MTPCandidate]) async {
-        if case .waiting = state { state = .connecting(candidates[0].productName) }
+        switch state {
+        case .waiting, .held: state = .connecting(candidates[0].productName)
+        default: break
+        }
         var firstError: Error?
         for candidate in candidates {
             let onDisconnect: @Sendable () -> Void = { [weak self] in

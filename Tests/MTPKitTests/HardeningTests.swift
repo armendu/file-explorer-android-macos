@@ -191,3 +191,22 @@ import Testing
         #expect(MTPDeviceFinder.unsharedMode([iface("fastboot", 0xFF, 0x42, 0x03)]) == nil)
     }
 }
+
+@Suite struct HolderTests {
+    @Test func readsTheProcessName() {
+        #expect(MTPDeviceFinder.holder("pid 59174, ptpcamerad", ownPID: 1) == "ptpcamerad")
+        #expect(MTPDeviceFinder.holder("pid 812, Android File Transfer Agent", ownPID: 1) == "Android File Transfer Agent")
+    }
+
+    @Test func thisProcessAndNobodyAreNotHolders() {
+        #expect(MTPDeviceFinder.holder(nil) == nil)
+        #expect(MTPDeviceFinder.holder("pid 42, AndroidExplorer", ownPID: 42) == nil)
+        #expect(MTPDeviceFinder.holder("garbage", ownPID: 1) == nil)
+        #expect(MTPDeviceFinder.holder("pid 7, ", ownPID: 1) == nil)
+    }
+
+    @Test func namesAreCleanedAndCapped() {
+        #expect(MTPDeviceFinder.holder("pid 7, evil\u{202E}/name", ownPID: 1) == "evil_name")
+        #expect(MTPDeviceFinder.holder("pid 7, " + String(repeating: "x", count: 500), ownPID: 1)?.count == 64)
+    }
+}

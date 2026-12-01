@@ -17,6 +17,8 @@ people who use the app.
   on the welcome screen, with the one setting to change.
 * Press Space (or ⌘Y) to preview a file in Quick Look, as in Finder. The preview follows the
   selection while it's open, and a file you've already previewed opens instantly.
+* When another app has the phone, the window names it. If it's macOS's photo import service,
+  which can't be quit like an app, it shows the Terminal command that frees the phone.
 * Big folders open much faster: the phone describes a whole folder at once instead of one file
   at a time, the way Android File Transfer does.
 * Copying shows its speed and roughly how long is left.

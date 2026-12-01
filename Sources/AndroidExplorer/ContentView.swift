@@ -24,6 +24,8 @@ struct ContentView: View {
             case .failed(let message):
                 StatusScreen(symbol: "exclamationmark.triangle", title: "Can’t access the device",
                              message: message + "\nRetrying automatically…", showsSpinner: true)
+            case .held(let device, let holder):
+                HeldScreen(device: device, holder: holder)
             case .ejected(let name):
                 StatusScreen(symbol: "eject", title: "\(name) was ejected",
                              message: "You can unplug it now, or use it with another app.") {
@@ -156,6 +158,47 @@ private struct WelcomeScreen: View {
         }
         .frame(maxWidth: 420, alignment: .leading)
         .padding(.top, 6)
+    }
+}
+
+/// Another process has the phone open. macOS's photo import service is the usual one, and it
+/// isn't an app people can quit, so it gets the command that stops it.
+private struct HeldScreen: View {
+    let device: String
+    let holder: String
+
+    static let photoImportService = "ptpcamerad"
+    static let stopCommand = "killall -9 ptpcamerad"
+
+    var body: some View {
+        if holder == Self.photoImportService {
+            StatusScreen(
+                symbol: "photo.on.rectangle.angled",
+                title: "macOS’s photo import service is using \(device)",
+                message: "It starts when Photos or Image Capture looks for cameras, and keeps the phone until it’s stopped. Quit Photos and Image Capture, then run this in Terminal. Android Explorer connects as soon as the phone is free.",
+                showsSpinner: true) {
+                HStack(spacing: 8) {
+                    Text(Self.stopCommand)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(Self.stopCommand, forType: .string)
+                    }
+                    .help("Copy the command to paste into Terminal")
+                }
+                .padding(.top, 4)
+            }
+        } else {
+            StatusScreen(
+                symbol: "lock.rectangle.stack",
+                title: "“\(holder)” is using \(device)",
+                message: "Only one app can use the phone at a time. Quit “\(holder)” and Android Explorer connects on its own.",
+                showsSpinner: true)
+        }
     }
 }
 

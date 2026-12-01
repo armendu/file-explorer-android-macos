@@ -107,7 +107,10 @@ the app once in Privacy & Security. No App Sandbox: IOUSBHost needs direct acces
 **Only one process can hold the MTP interface.** Android File Transfer, OpenMTP, Image Capture
 and Photos all grab it, and opening it then fails with `kIOReturnExclusiveAccess` (`.busy`).
 Eject is the app's side of the same deal: it lets go and doesn't reconnect until the device is
-unplugged or the user asks.
+unplugged or the user asks. The registry names the holder (`UsbExclusiveOwner`, "pid 59174,
+ptpcamerad"), so the finder reads it and the app says who has the phone instead of failing to
+open it. The usual one is `ptpcamerad`, macOS's photo import service: Photos and Image Capture
+start it, it isn't an app anyone can quit, and it keeps the phone until it's killed.
 
 **Only interfaces named "MTP" are opened.** Matching every Still Image interface also matched
 iPhones and cameras, and the finder polls every 1.5 s, so it kept opening an iPhone that was
