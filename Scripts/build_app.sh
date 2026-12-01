@@ -12,6 +12,12 @@ APP="build/Android Explorer.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$("${BUILD[@]}" --show-bin-path)/AndroidExplorer" "$APP/Contents/MacOS/AndroidExplorer"
+# SwiftPM records the deployment target as the SDK the binary was built with, and macOS runs an
+# app built against an SDK older than 26 in compatibility mode, without Liquid Glass. Record the
+# SDK it was really built with; the minimum stays 14.
+vtool -set-build-version macos 14.0 "$(xcrun --sdk macosx --show-sdk-version)" -replace \
+    -output "$APP/Contents/MacOS/AndroidExplorer" "$APP/Contents/MacOS/AndroidExplorer"
+cp Assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -23,6 +29,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>Android Explorer</string>
     <key>CFBundleIdentifier</key><string>com.armendu.AndroidExplorer</string>
     <key>CFBundleExecutable</key><string>AndroidExplorer</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
     <key>CFBundleVersion</key><string>${VERSION}</string>

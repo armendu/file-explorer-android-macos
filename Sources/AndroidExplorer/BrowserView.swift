@@ -1,5 +1,7 @@
 import AppKit
+import Combine
 import MTPKit
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -12,19 +14,16 @@ struct BrowserView: View {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
         } detail: {
-            VStack(spacing: 0) {
-                FileTable()
-                Divider()
-                PathBar()
-            }
-            .overlay(alignment: .bottom) {
-                if let transfer = model.transfer {
-                    TransferPanel(transfer: transfer)
-                        .padding(.bottom, 44)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+            FileTable()
+                .bottomBar { PathBar() }
+                .overlay(alignment: .bottom) {
+                    if let transfer = model.transfer {
+                        TransferPanel(transfer: transfer)
+                            .padding(.bottom, 44)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
-            }
-            .animation(.snappy, value: model.transfer != nil)
+                .animation(.snappy, value: model.transfer != nil)
         }
         .navigationTitle(model.location?.path.last?.name ?? model.deviceName)
         .navigationSubtitle(model.deviceName)
@@ -60,16 +59,23 @@ private struct BrowserToolbar: ToolbarContent {
             }
             .controlGroupStyle(.navigation)
         }
+        // Glass groups, Finder-style: what adds to the device, what copies off it, then Delete apart.
         ToolbarItemGroup(placement: .primaryAction) {
             Button { model.beginNewFolder() } label: { Label("New Folder", systemImage: "folder.badge.plus") }
                 .help("Create a folder on the device")
                 .disabled(!model.canModify)
-            Button { model.chooseFilesToUpload() } label: { Label("Copy to Device", systemImage: "arrow.up.doc") }
+            Button { model.chooseFilesToUpload() } label: { Label("Copy to Device", systemImage: "square.and.arrow.up") }
                 .help("Copy files from your Mac into this folder")
                 .disabled(!model.canModify)
-            Button { model.copySelectionToMac() } label: { Label("Copy to Mac", systemImage: "arrow.down.doc") }
+        }
+        if #available(macOS 26, *) { ToolbarSpacer(.fixed, placement: .primaryAction) }
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button { model.copySelectionToMac() } label: { Label("Copy to Mac", systemImage: "square.and.arrow.down") }
                 .help("Copy the selected items to your Mac")
                 .disabled(!model.canCopy)
+        }
+        if #available(macOS 26, *) { ToolbarSpacer(.fixed, placement: .primaryAction) }
+        ToolbarItemGroup(placement: .primaryAction) {
             Button { model.requestDeletion() } label: { Label("Delete", systemImage: "trash") }
                 .help("Delete the selected items from the device")
                 .disabled(!model.canDelete)
@@ -125,23 +131,54 @@ private struct Sidebar: View {
             Section {
                 ForEach(model.storages) { StorageRow(storage: $0).tag($0.id) }
             } header: {
-                HStack {
-                    Text(model.deviceName)
-                    Spacer()
-                    Button { model.eject() } label: { Image(systemName: "eject") }
-                        .buttonStyle(.borderless)
-                        .help("Eject \(model.deviceName) so another app can use it")
-                        .accessibilityLabel("Eject")
-                        .disabled(model.transfer != nil)
-                }
+                DeviceHeader()
             }
         }
         .listStyle(.sidebar)
     }
 }
 
+/// The phone itself, above its storages: a name you can read at a glance rather than a faint
+/// section label, and Eject beside it as in Finder.
+private struct DeviceHeader: View {
+    @Environment(BrowserModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "smartphone")
+                .font(.system(size: 20, weight: .light))
+                .foregroundStyle(.secondary)
+                .frame(width: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.deviceName)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(model.deviceName)
+                Text("Connected over USB")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Button { model.eject() } label: { Image(systemName: "eject") }
+                .buttonStyle(.borderless)
+                .help("Eject \(model.deviceName) so another app can use it")
+                .accessibilityLabel("Eject \(model.deviceName)")
+                .disabled(model.transfer != nil)
+        }
+        .textCase(nil)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
+        .accessibilityElement(children: .contain)
+    }
+}
+
 private struct StorageRow: View {
     let storage: MTPStorage
+    /// Increased on the selected row, where an accent bar would vanish into the accent highlight.
+    @Environment(\.backgroundProminence) private var prominence
 
     private var used: Double {
         storage.capacity == 0 ? 0 : Double(storage.capacity - storage.freeSpace) / Double(storage.capacity)
@@ -156,10 +193,7 @@ private struct StorageRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(storage.displayName + (storage.isReadOnly ? " (read-only)" : "")).lineLimit(1)
                 if storage.capacity > 0 {
-                    ProgressView(value: used)
-                        .controlSize(.mini)
-                        .accessibilityLabel("Space used")
-                        .tint(used > 0.9 ? .red : .accentColor)
+                    usageBar
                     Text("\(byteCount(storage.freeSpace)) free of \(byteCount(storage.capacity))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -170,6 +204,27 @@ private struct StorageRow: View {
         .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
     }
+
+    /// Drawn rather than a ProgressView: on a selected row macOS paints the native bar in the
+    /// highlight's own blue, so the fill disappeared.
+    private var usageBar: some View {
+        let selected = prominence == .increased
+        // Nearly full is a warning, not an error; the words below say the same.
+        let fill: Color = used > 0.9 ? .orange : selected ? .white : .accentColor
+        return Capsule()
+            .fill(selected ? AnyShapeStyle(.white.opacity(0.3)) : AnyShapeStyle(.quaternary))
+            .overlay(alignment: .leading) {
+                GeometryReader { proxy in
+                    Capsule()
+                        .fill(fill)
+                        .frame(width: max(proxy.size.height, proxy.size.width * min(max(used, 0), 1)))
+                }
+            }
+            .frame(height: 4)
+            .accessibilityElement()
+            .accessibilityLabel("Space used")
+            .accessibilityValue(Text(used, format: .percent.precision(.fractionLength(0))))
+    }
 }
 
 // MARK: - File table
@@ -177,6 +232,7 @@ private struct StorageRow: View {
 private struct FileTable: View {
     @Environment(BrowserModel.self) private var model
     @State private var isDropTarget = false
+    @State private var dateFormatter = Self.makeDateFormatter()
 
     var body: some View {
         @Bindable var model = model
@@ -189,12 +245,14 @@ private struct FileTable: View {
             }
             .width(min: 180, ideal: 360)
             TableColumn("Date Modified", value: \.modified) { row in
-                Text(row.object.modified?.formatted(date: .abbreviated, time: .shortened) ?? "--")
+                Text(row.object.modified.map(dateFormatter.string(from:)) ?? "--")
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .width(min: 120, ideal: 170)
             TableColumn("Size", value: \.size) { row in
                 Text(row.isFolder ? "--" : byteCount(row.size))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -212,6 +270,17 @@ private struct FileTable: View {
                 }
             }
         }
+        // Space previews, as in Finder; while the preview is open it follows the selection.
+        .onKeyPress(.space) {
+            guard model.isPreviewing || model.canPreview else { return .ignored }
+            model.togglePreview()
+            return .handled
+        }
+        .onChange(of: model.selection) {
+            // Also while the first copy is still on its way, so the panel opens on what's selected.
+            if model.isPreviewing { model.previewSelection() }
+        }
+        .quickLookPreview(Binding(get: { model.previewURL }, set: { if $0 == nil { model.closePreview() } }))
         .contextMenu(forSelectionType: UInt32.self) { ids in
             let targets = model.rows(for: ids)
             if targets.isEmpty {
@@ -222,6 +291,13 @@ private struct FileTable: View {
             }
             if targets.count == 1, let row = targets.first {
                 Button(row.isFolder ? "Open" : "Open with Default App") { model.open(row) }
+                if !row.isFolder {
+                    Button("Quick Look “\(row.name)”") {
+                        model.selection = ids
+                        model.previewSelection()
+                    }
+                    .disabled(model.transfer != nil)
+                }
                 Button("Rename…") {
                     model.selection = ids
                     model.beginRename()
@@ -256,15 +332,46 @@ private struct FileTable: View {
         } isTargeted: { isDropTarget = $0 && model.canModify }
         .overlay {
             if isDropTarget {
-                RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 3).padding(2)
+                // Names the folder the files will land in, so the target isn't a guess.
+                ZStack(alignment: .bottom) {
+                    RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.06))
+                    RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 3)
+                    // A material capsule reads with every accent colour; white on yellow doesn't.
+                    Text("Copy to “\(model.location?.path.last?.name ?? model.deviceName)”")
+                        .fontWeight(.semibold)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .glassCapsule()
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 14)
+                }
+                .padding(2)
+                .allowsHitTesting(false)
             }
         }
         .overlay { emptyState }
+        // A formatter keeps the pattern it was made with, so a new 12/24-hour or region setting,
+        // or midnight turning "Today" into "Yesterday", needs a new one.
+        .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)
+            .merge(with: NotificationCenter.default.publisher(for: .NSCalendarDayChanged))
+            .receive(on: RunLoop.main)) { _ in dateFormatter = Self.makeDateFormatter() }
+    }
+
+    /// Finder's dates: "Today at 14:03", then the date.
+    private static func makeDateFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        formatter.doesRelativeDateFormatting = true
+        return formatter
     }
 
     @ViewBuilder private var emptyState: some View {
         if model.isLoading && model.rows.isEmpty {
-            ProgressView()
+            ProgressView("Loading…").controlSize(.small)
         } else if let error = model.listError {
             ContentUnavailableView {
                 Label("Couldn’t open this folder", systemImage: "exclamationmark.triangle")
@@ -278,7 +385,8 @@ private struct FileTable: View {
                 ContentUnavailableView.search(text: model.searchText)
             } else if model.rows.isEmpty {
                 ContentUnavailableView("Empty folder", systemImage: "folder",
-                                       description: model.canModify ? Text("Drop files here to copy them to the device.") : nil)
+                                       description: model.canModify
+                                           ? Text("Drop files here, or choose File › Copy Files to Device… (⌘U).") : nil)
             } else {
                 ContentUnavailableView("Only hidden files", systemImage: "eye.slash",
                                        description: Text("Choose View › Show Hidden Files (⇧⌘.) to see them."))
@@ -349,8 +457,7 @@ private struct PathBar: View {
         }
         .font(.callout)
         .padding(.horizontal, 12)
-        .frame(height: 28)
-        .background(.bar)
+        .frame(height: 30)
     }
 }
 
@@ -361,7 +468,7 @@ private struct TransferPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(transfer.title).font(.headline).lineLimit(1)
+                Text(transfer.title).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 Button("Cancel") { model.cancelTransfer() }
                     .keyboardShortcut(.cancelAction)
@@ -381,16 +488,26 @@ private struct TransferPanel: View {
                     .truncationMode(.middle)
                 Spacer()
                 if transfer.totalBytes > 0 {
-                    Text("\(byteCount(transfer.completedBytes)) of \(byteCount(transfer.totalBytes))")
-                        .monospacedDigit()
+                    Text(amounts).monospacedDigit().lineLimit(1).layoutPriority(1)
                 }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
         }
-        .padding(14)
+        .padding(16)
         .frame(width: 420)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
+        .glassPanel(cornerRadius: 22)
+    }
+
+    /// "1.2 GB of 3.4 GB · 28 MB/s · About 1 min left" once there's a speed to go on.
+    private var amounts: String {
+        var parts = ["\(byteCount(transfer.completedBytes)) of \(byteCount(transfer.totalBytes))"]
+        if !transfer.cancelRequested, let rate = transfer.rate(), rate > 0 {
+            parts.append("\(byteCount(UInt64(rate)))/s")
+            if let left = transfer.remaining() {
+                parts.append("About \(left.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))) left")
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 }

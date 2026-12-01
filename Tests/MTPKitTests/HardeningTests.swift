@@ -155,3 +155,58 @@ import Testing
         #expect(!device.isDisconnected)
     }
 }
+
+@Suite struct UnsharedAndroidTests {
+    private func iface(_ name: String?, _ c: Int, _ s: Int, _ p: Int) -> USBInterfaceInfo {
+        USBInterfaceInfo(name: name, interfaceClass: c, subclass: s, interfaceProtocol: p)
+    }
+
+    private var adb: USBInterfaceInfo { iface("ADB Interface", 0xFF, 0x42, 0x01) }
+
+    /// What a Pixel 6 Pro set to "USB webcam" shows, with USB debugging on.
+    @Test func pixelAsWebcam() {
+        let pixel = [iface("Android Webcam", 0x0E, 0x01, 0), iface("Video Streaming", 0x0E, 0x02, 1), adb]
+        #expect(MTPDeviceFinder.unsharedMode(pixel) == .webcam)
+        #expect(MTPDeviceFinder.unsharedMode(Array(pixel.prefix(2))) == .webcam)
+    }
+
+    @Test func otherModes() {
+        #expect(MTPDeviceFinder.unsharedMode([iface(nil, 0xE0, 0x01, 0x03), iface(nil, 0x0A, 0, 0), adb]) == .tethering)
+        #expect(MTPDeviceFinder.unsharedMode([iface(nil, 0x02, 0x0D, 0), adb]) == .tethering)
+        #expect(MTPDeviceFinder.unsharedMode([iface(nil, 0x01, 0x01, 0), iface(nil, 0x01, 0x03, 0), adb]) == .midi)
+        #expect(MTPDeviceFinder.unsharedMode([adb]) == .noDataTransfer)
+    }
+
+    @Test func fileTransferIsNotAHint() {
+        #expect(MTPDeviceFinder.unsharedMode([iface("MTP", 0x06, 0x01, 0x01), adb]) == nil)
+        #expect(MTPDeviceFinder.unsharedMode([iface("mtp", 0xFF, 0xFF, 0x00)]) == nil)
+    }
+
+    /// Without an ADB interface or Android's webcam, it could be an iPhone, a camera or a keyboard.
+    @Test func otherDevicesAreIgnored() {
+        #expect(MTPDeviceFinder.unsharedMode([]) == nil)
+        #expect(MTPDeviceFinder.unsharedMode([iface("PTP", 0x06, 0x01, 0x01), iface(nil, 0xFF, 0xFE, 0x02)]) == nil)
+        #expect(MTPDeviceFinder.unsharedMode([iface("FaceTime HD Camera", 0x0E, 0x01, 0)]) == nil)
+        #expect(MTPDeviceFinder.unsharedMode([iface(nil, 0x03, 0x01, 0x01)]) == nil)
+        #expect(MTPDeviceFinder.unsharedMode([iface("fastboot", 0xFF, 0x42, 0x03)]) == nil)
+    }
+}
+
+@Suite struct HolderTests {
+    @Test func readsTheProcessName() {
+        #expect(MTPDeviceFinder.holder("pid 59174, ptpcamerad", ownPID: 1) == "ptpcamerad")
+        #expect(MTPDeviceFinder.holder("pid 812, Android File Transfer Agent", ownPID: 1) == "Android File Transfer Agent")
+    }
+
+    @Test func thisProcessAndNobodyAreNotHolders() {
+        #expect(MTPDeviceFinder.holder(nil) == nil)
+        #expect(MTPDeviceFinder.holder("pid 42, AndroidExplorer", ownPID: 42) == nil)
+        #expect(MTPDeviceFinder.holder("garbage", ownPID: 1) == nil)
+        #expect(MTPDeviceFinder.holder("pid 7, ", ownPID: 1) == nil)
+    }
+
+    @Test func namesAreCleanedAndCapped() {
+        #expect(MTPDeviceFinder.holder("pid 7, evil\u{202E}/name", ownPID: 1) == "evil_name")
+        #expect(MTPDeviceFinder.holder("pid 7, " + String(repeating: "x", count: 500), ownPID: 1)?.count == 64)
+    }
+}

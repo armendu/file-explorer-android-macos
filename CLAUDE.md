@@ -81,6 +81,7 @@ make test      # unit tests, against FakeDevice; no phone needed
 make probe     # round-trip check against the connected device (writes, then deletes, a scratch folder)
 make run       # Release build, then launch it (quits a running copy first)
 make bump      # raise VERSION, once per pull request (PART=minor|major)
+make icon      # redraw Assets/AppIcon.icns from Scripts/make_icon.swift
 ```
 
 ## Layout
@@ -92,6 +93,7 @@ Sources/
   AndroidExplorer/  the app: BrowserModel (@MainActor, all state), views, App (menus, quit guard)
   mtp-probe/        command-line end-to-end check against a real device
 Tests/MTPKitTests/  Swift Testing; FakeDevice is an MTP device in memory behind MTPTransport
+Assets/             Logo.svg and the AppIcon.icns drawn from the same geometry by make_icon.swift
 Scripts/            app bundle, DMG and their checks
 ```
 
@@ -105,11 +107,17 @@ the app once in Privacy & Security. No App Sandbox: IOUSBHost needs direct acces
 **Only one process can hold the MTP interface.** Android File Transfer, OpenMTP, Image Capture
 and Photos all grab it, and opening it then fails with `kIOReturnExclusiveAccess` (`.busy`).
 Eject is the app's side of the same deal: it lets go and doesn't reconnect until the device is
-unplugged or the user asks.
+unplugged or the user asks. The registry names the holder (`UsbExclusiveOwner`, "pid 59174,
+ptpcamerad"), so the finder reads it and the app says who has the phone instead of failing to
+open it. The usual one is `ptpcamerad`, macOS's photo import service: Photos and Image Capture
+start it, it isn't an app anyone can quit, and it keeps the phone until it's killed.
 
 **Only interfaces named "MTP" are opened.** Matching every Still Image interface also matched
 iPhones and cameras, and the finder polls every 1.5 s, so it kept opening an iPhone that was
 only charging.
+An Android device in another USB mode (webcam, tethering, MIDI, charging with USB debugging
+on) is recognised from the registry by its ADB interface or Android's "Android Webcam" name,
+never opened, so the welcome screen can say to choose File transfer.
 
 **PTP transaction IDs start at 0 for OpenSession**, then count from 1 and skip `0xFFFFFFFF`.
 Replies from other transactions (a late answer to a cancelled one) are dropped by the parser.
@@ -123,6 +131,17 @@ packet, or the device waits forever.
 mean the byte stream can't be trusted any more, so the device is marked disconnected.
 `.unreadable` means one dataset didn't parse; listings and storage lists skip that entry and
 carry on. One odd file used to disconnect the whole phone, every time the folder was opened.
+
+**A folder is described in four requests, not one per item.** GetObjectHandles says what's in
+it; then one GetObjectPropList each for format, size, name and date covers every item. Asking
+GetObjectInfo per item took tens of seconds for a camera folder. Android adds the folder itself
+to the list, and for the root every storage's top level, so only handles from GetObjectHandles
+are kept. Items a list leaves out are asked for one by one; a refused, unreadable or oversized
+list switches the device to item by item for the rest of the session (`listsItemByItem`). Folders
+of four items or fewer, or more than 120,000, go item by item too: the second limit keeps the
+largest list, names, under the 64 MB a list may be. Lists are streamed, not collected, so one over
+64 MB (a device ignoring "depth 1" may send everything it holds) is cancelled like a download
+instead of breaking the session, and a slow phone isn't cut off after 60 s.
 
 **There's one reply deadline, and streamed data resets it.** A collected reply has to finish
 within `replyTimeout` (60 s); a streamed one has to deliver data at least that often. Deletes
@@ -149,7 +168,9 @@ them unique per folder before anything is sent.
 
 **Opening a file never runs code.** `FileRow.opensDirectly` is an allowlist: images, audio and
 video, PDF, plain and rich text, documents and JSON open in their app, unless they also conform
-to script, executable, SVG or HTML. Everything else is revealed in Finder instead.
+to script, executable, SVG or HTML. Everything else is revealed in Finder instead. Quick Look
+(Space) previews any file: it renders in the system's sandboxed preview extensions and never runs
+it, the same as previewing a download in Finder.
 
 **Callbacks can outlive the device they came from.** Results are checked against the device
 they were started on (`pending.device === device`, `!Task.isCancelled`), so a listing from a

@@ -45,6 +45,11 @@ struct ByteReader {
         return bytes[offset..<offset + size].reversed().reduce(0) { $0 << 8 | T($1) }
     }
 
+    mutating func skip(_ count: Int) throws {
+        guard count >= 0, remaining >= count else { throw MTPError.unreadable("Unexpected end of data at byte \(offset)") }
+        offset += count
+    }
+
     mutating func string() throws -> String {
         let count = Int(try u8())
         guard count > 0 else { return "" }

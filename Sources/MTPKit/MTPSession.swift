@@ -151,6 +151,7 @@ enum MTP {
         static let getDevicePropValue: UInt16 = 0x1015
         static let getObjectPropValue: UInt16 = 0x9803
         static let setObjectPropValue: UInt16 = 0x9804
+        static let getObjectPropList: UInt16 = 0x9805
     }
 
     enum Resp {
@@ -160,8 +161,10 @@ enum MTP {
     }
 
     enum Prop {
+        static let objectFormat: UInt32 = 0xDC02
         static let objectSize: UInt32 = 0xDC04
         static let objectFileName: UInt32 = 0xDC07
+        static let dateModified: UInt32 = 0xDC09
         static let deviceFriendlyName: UInt32 = 0xD402
     }
 

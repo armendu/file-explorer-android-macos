@@ -6,7 +6,7 @@
 APP := build/Android Explorer.app
 
 .DEFAULT_GOAL := help
-.PHONY: help build release dmg test probe run install version bump clean
+.PHONY: help build release dmg test probe run install icon version bump clean
 
 help: ## list every target
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  make %-10s %s\n", $$1, $$2}'
@@ -37,6 +37,12 @@ install: release ## copy the app to ~/Applications
 	@mkdir -p ~/Applications
 	rm -rf ~/Applications/"Android Explorer.app"
 	cp -R "$(APP)" ~/Applications/
+
+# Assets/Logo.svg is the same drawing; change both together.
+icon: ## redraw Assets/AppIcon.icns from Scripts/make_icon.swift
+	@rm -rf build/AppIcon.iconset && mkdir -p build
+	swift Scripts/make_icon.swift build/AppIcon.iconset
+	iconutil -c icns build/AppIcon.iconset -o Assets/AppIcon.icns
 
 version: ## print the app's version
 	@cat VERSION

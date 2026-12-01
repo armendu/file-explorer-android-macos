@@ -27,6 +27,13 @@ ACTUAL_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" 
 [ "$ACTUAL_VERSION" = "$EXPECTED_VERSION" ] \
     || fail "version is '$ACTUAL_VERSION', expected VERSION '$EXPECTED_VERSION'"
 
+# Built against an older SDK, macOS 26 and later show the app without Liquid Glass.
+SDK_MAJOR=$(vtool -arch arm64 -show-build "$APP/Contents/MacOS/AndroidExplorer" | awk '$1 == "sdk" { split($2, v, "."); print v[1]; exit }')
+[ "${SDK_MAJOR:-0}" -ge 26 ] || fail "binary records SDK ${SDK_MAJOR:-none}, expected 26 or later"
+
+# Without it the Dock, Finder and About show a blank app.
+[ -s "$APP/Contents/Resources/AppIcon.icns" ] || fail "no AppIcon.icns in Contents/Resources"
+
 # Apple silicon won't run unsigned code at all; ad hoc is enough.
 codesign --verify --strict "$APP" 2>/dev/null || fail "code signature doesn't verify"
 

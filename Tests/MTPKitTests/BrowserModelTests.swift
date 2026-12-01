@@ -245,6 +245,20 @@ func waitUntil(_ condition: () -> Bool) async throws {
         }
     }
 
+    /// Two files whose claimed sizes add up past 2⁶⁴ used to trap while totalling the copy.
+    @Test func impossibleSizesFailTheCopyInsteadOfCrashing() async throws {
+        let fake = FakeDevice()
+        let huge = UInt64.max / 2 + 1
+        let ids = ["a.bin", "b.bin"].map {
+            fake.add(.init(parent: 0, name: $0, data: Data("x".utf8), reportedSize: 0xFFFF_FFFF, exactSize: huge))
+        }
+        let (model, _) = try await connectedModel(fake)
+        model.selection = Set(ids)
+        model.copySelection(to: try temporaryFolder())
+        try await waitUntil { model.alert != nil }
+        #expect(model.transfer == nil)
+    }
+
     @Test func secondTransferWaitsForTheFirst() async throws {
         let fake = FakeDevice()
         let handle = fake.add(.init(parent: 0, name: "a.txt", data: Data("a".utf8)))
@@ -278,6 +292,48 @@ func waitUntil(_ condition: () -> Bool) async throws {
         transfer.completedBytes = 50
         #expect(transfer.fraction == 0.5)
     }
+
+    @Test func speedWaitsForTwoSecondsOfCopying() {
+        var transfer = Transfer(title: "Copying", totalBytes: 1000)
+        #expect(transfer.rate(at: 10) == nil)
+        transfer.started = 10
+        #expect(transfer.rate(at: 20) == nil)
+        transfer.completedBytes = 100
+        #expect(transfer.rate(at: 11.9) == nil)
+        #expect(transfer.rate(at: 12) == 50)
+    }
+
+    @Test func timeLeftRoundsUpToWhatItShows() {
+        // 10,000 bytes in 100 s: 100 bytes a second.
+        var transfer = Transfer(title: "Copying", completedBytes: 10_000, totalBytes: 10_000 + 100 * 3599, started: 0)
+        #expect(transfer.remaining(at: 100) == .seconds(3600))
+        transfer.totalBytes = 10_000 + 100 * 61
+        #expect(transfer.remaining(at: 100) == .seconds(120))
+        transfer.totalBytes = 10_000 + 100 * 42
+        #expect(transfer.remaining(at: 100) == .seconds(42))
+        transfer.totalBytes = 10_000
+        #expect(transfer.remaining(at: 100) == nil)
+        transfer.totalBytes = 1000
+        transfer.cancelRequested = true
+        #expect(transfer.remaining(at: 100) == nil)
+    }
+
+    /// A device can claim a file is 16 EB and then send one byte a minute; formatting that many
+    /// seconds used to crash the app.
+    @Test func noEstimateForAnImpossibleTransfer() {
+        let transfer = Transfer(title: "Copying", completedBytes: 1, totalBytes: .max, started: 0)
+        #expect(transfer.rate(at: 60) != nil)
+        #expect(transfer.remaining(at: 60) == nil)
+        let justOver = Transfer(title: "Copying", completedBytes: 100,
+                                totalBytes: 100 + 100 * UInt64(Transfer.longestEstimate) + 100, started: 0)
+        #expect(justOver.remaining(at: 100) == nil)
+    }
+
+    @Test func sizesSaturateInsteadOfOverflowing() {
+        #expect(UInt64(1).saturatingAdd(2) == 3)
+        #expect(UInt64.max.saturatingAdd(1) == .max)
+        #expect((UInt64.max / 2 + 1).saturatingAdd(UInt64.max / 2 + 1) == .max)
+    }
 }
 
 @Suite struct OpenPolicyTests {
@@ -292,7 +348,7 @@ func waitUntil(_ condition: () -> Bool) async throws {
 
     @Test(arguments: ["a.command", "a.sh", "a.tool", "a.py", "a.scpt", "a.jar", "a.app", "a.pkg", "a.dmg", "a.terminal",
                       "a.fileloc", "a.webloc", "a.inetloc", "a.url", "a.svg", "a.html", "a.mobileconfig", "a.shortcut",
-                      "noextension", "a.jpg.command", "a.unknownext"])
+                      "a.webarchive", "a.docm", "noextension", "a.jpg.command", "a.unknownext"])
     func anythingThatCouldRunCodeIsOnlyRevealed(name: String) {
         #expect(!row(name).opensDirectly)
     }
@@ -416,5 +472,180 @@ func waitUntil(_ condition: () -> Bool) async throws {
         try await waitUntil { model.rows.count == 2 }
         #expect(model.alert == nil)
         #expect(Set(fake.objects.values.map(\.name)) == ["Caf\u{E9}.txt", "cafe\u{301} 2.txt"])
+    }
+}
+
+@MainActor @Suite struct QuickLookTests {
+    private func downloads(_ fake: FakeDevice) -> Int { fake.commands.filter { $0.op == MTP.Op.getObject }.count }
+
+    @Test func previewCopiesTheFileOnceAndClosesOnToggle() async throws {
+        let fake = FakeDevice()
+        let id = fake.add(.init(parent: 0, name: "p.jpg", data: Data("jpg".utf8)))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [id]
+        model.togglePreview()
+        try await waitUntil { model.previewURL != nil }
+        let url = try #require(model.previewURL)
+        #expect(try Data(contentsOf: url) == Data("jpg".utf8))
+        #expect(url.lastPathComponent == "p.jpg")
+
+        model.togglePreview()
+        #expect(model.previewURL == nil)
+        model.togglePreview()
+        try await waitUntil { model.previewURL != nil }
+        #expect(model.previewURL == url)
+        #expect(downloads(fake) == 1)
+    }
+
+    @Test func previewFollowsTheSelection() async throws {
+        let fake = FakeDevice()
+        let a = fake.add(.init(parent: 0, name: "a.txt", data: Data("a".utf8)))
+        let b = fake.add(.init(parent: 0, name: "b.txt", data: Data("b".utf8)))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [a]
+        model.previewSelection()
+        try await waitUntil { model.previewURL?.lastPathComponent == "a.txt" }
+        model.selection = [b]
+        model.previewSelection()
+        try await waitUntil { model.previewURL?.lastPathComponent == "b.txt" }
+        #expect(try Data(contentsOf: #require(model.previewURL)) == Data("b".utf8))
+    }
+
+    @Test func foldersAreNotPreviewed() async throws {
+        let fake = FakeDevice()
+        let folder = fake.add(.init(parent: 0, name: "DCIM", isFolder: true))
+        let (model, _) = try await connectedModel(fake)
+        model.selection = [folder]
+        #expect(!model.canPreview)
+        model.togglePreview()
+        #expect(model.transfer == nil && model.previewURL == nil)
+    }
+
+    @Test func aNewSelectionSupersedesACopyInProgress() async throws {
+        let fake = FakeDevice()
+        let a = fake.add(.init(parent: 0, name: "a.mov", data: Data(count: 200_000)))
+        let b = fake.add(.init(parent: 0, name: "b.txt", data: Data("b".utf8)))
+        let (model, _) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        model.selection = [a]
+        model.togglePreview()
+        try await waitUntil { model.transfer != nil }
+        // Still copying, so nothing to show yet, but the panel is on its way and follows the selection.
+        #expect(model.isPreviewing && model.previewURL == nil)
+        fake.readDelay = 0
+        model.selection = [b]
+        model.previewSelection()
+        try await waitUntil { model.previewURL?.lastPathComponent == "b.txt" }
+        #expect(try Data(contentsOf: #require(model.previewURL)) == Data("b".utf8))
+        #expect(model.alert == nil)
+        try await waitUntil { model.transfer == nil && model.previewURL?.lastPathComponent == "b.txt" }
+    }
+
+    @Test func unplugDuringACopyClosesThePreviewQuietly() async throws {
+        let fake = FakeDevice()
+        let id = fake.add(.init(parent: 0, name: "big.mov", data: Data(count: 200_000)))
+        let (model, device) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        model.selection = [id]
+        model.togglePreview()
+        try await waitUntil { model.transfer != nil }
+        device.markDisconnected()
+        try await waitUntil { model.device == nil && model.transfer == nil }
+        #expect(!model.isPreviewing && model.previewURL == nil)
+        #expect(model.alert == nil)
+    }
+
+    @Test func releasingTheDeviceDeletesItsPreviewCopies() async throws {
+        let fake = FakeDevice()
+        let id = fake.add(.init(parent: 0, name: "p.jpg", data: Data("jpg".utf8)))
+        let (model, device) = try await connectedModel(fake)
+        model.selection = [id]
+        model.togglePreview()
+        try await waitUntil { model.previewURL != nil }
+        let folder = try #require(model.previewURL).deletingLastPathComponent()
+        device.markDisconnected()
+        try await waitUntil { !FileManager.default.fileExists(atPath: folder.path) }
+    }
+
+    @Test func closingWhileCopyingCancelsTheCopy() async throws {
+        let fake = FakeDevice()
+        let id = fake.add(.init(parent: 0, name: "big.mov", data: Data(count: 200_000)))
+        let (model, _) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        model.selection = [id]
+        model.togglePreview()
+        try await waitUntil { model.transfer != nil }
+        model.togglePreview()
+        try await waitUntil { model.transfer == nil }
+        #expect(model.previewURL == nil)
+        #expect(model.alert == nil)
+    }
+}
+
+/// A value tests change while the model reads it from another thread.
+final class Locked<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
+
+@MainActor @Suite struct HeldDeviceTests {
+    @Test func aHeldPhoneIsNamedThenConnectsOnceFree() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let holder = Locked<String?>("ptpcamerad")
+        let opens = Locked(0)
+        let source = BrowserModel.DeviceSource(
+            candidates: { [MTPCandidate(id: 1, productName: "Pixel 6 Pro", holder: holder.value)] },
+            unsharedAndroids: { [] },
+            open: { _, _ in
+                opens.value += 1
+                return try MTPDevice.testDevice(fake)
+            })
+        let model = BrowserModel(autoConnect: false, source: source)
+
+        await model.tick()
+        guard case .held(let device, let by) = model.state else { Issue.record("should be held, is \(model.state)"); return }
+        #expect(device == "Pixel 6 Pro" && by == "ptpcamerad")
+        // Opening would only fail with "busy", so it isn't tried while the phone is held.
+        #expect(opens.value == 0)
+
+        holder.value = nil
+        await model.tick()
+        guard case .connected = model.state else { Issue.record("should be connected, is \(model.state)"); return }
+        #expect(opens.value == 1)
+    }
+
+    @Test func aFreePhoneIsPreferredOverAHeldOne() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let opened = Locked<UInt64?>(nil)
+        let source = BrowserModel.DeviceSource(
+            candidates: { [MTPCandidate(id: 1, productName: "Held", holder: "Image Capture"),
+                           MTPCandidate(id: 2, productName: "Free", holder: nil)] },
+            unsharedAndroids: { [] },
+            open: { candidate, _ in
+                opened.value = candidate.id
+                return try MTPDevice.testDevice(fake)
+            })
+        let model = BrowserModel(autoConnect: false, source: source)
+        await model.tick()
+        guard case .connected = model.state else { Issue.record("should be connected, is \(model.state)"); return }
+        #expect(opened.value == 2)
+    }
+
+    @Test func noPhoneIsWaitingAndNamesOneInAnotherMode() async throws {
+        let source = BrowserModel.DeviceSource(
+            candidates: { [] },
+            unsharedAndroids: { [UnsharedAndroid(productName: "Pixel 6 Pro", mode: .webcam)] },
+            open: { _, _ in throw MTPError.disconnected })
+        let model = BrowserModel(autoConnect: false, source: source)
+        await model.tick()
+        guard case .waiting = model.state else { Issue.record("should be waiting, is \(model.state)"); return }
+        #expect(model.unshared == UnsharedAndroid(productName: "Pixel 6 Pro", mode: .webcam))
     }
 }
