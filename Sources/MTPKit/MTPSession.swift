@@ -34,8 +34,7 @@ final class MTPSession {
 
     /// Command → optional data out → data in (collected, or streamed to `sink`) → response.
     func transaction(_ op: UInt16, _ params: [UInt32] = [], dataOut: DataOut? = nil, timeout: TimeInterval? = nil,
-                     maxBytes: Int? = nil, sink: ((UnsafeRawBufferPointer) throws -> Void)? = nil) throws -> Response {
-        let maxCollectedBytes = maxBytes ?? self.maxCollectedBytes
+                     sink: ((UnsafeRawBufferPointer) throws -> Void)? = nil) throws -> Response {
         if isClosed() { throw MTPError.disconnected }
         transactionID = transactionID == 0xFFFF_FFFE ? 1 : transactionID &+ 1
         let tid = transactionID

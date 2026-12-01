@@ -136,10 +136,12 @@ carry on. One odd file used to disconnect the whole phone, every time the folder
 it; then one GetObjectPropList each for format, size, name and date covers every item. Asking
 GetObjectInfo per item took tens of seconds for a camera folder. Android adds the folder itself
 to the list, and for the root every storage's top level, so only handles from GetObjectHandles
-are kept. Items a list leaves out are asked for one by one; a refused or unreadable list
-switches the device to item by item for the rest of the session (`listsItemByItem`). Folders of
-four items or fewer, or more than 120,000, go item by item too: the second limit keeps the
-largest list, names, under the 64 MB a list may be.
+are kept. Items a list leaves out are asked for one by one; a refused, unreadable or oversized
+list switches the device to item by item for the rest of the session (`listsItemByItem`). Folders
+of four items or fewer, or more than 120,000, go item by item too: the second limit keeps the
+largest list, names, under the 64 MB a list may be. Lists are streamed, not collected, so one over
+64 MB (a device ignoring "depth 1" may send everything it holds) is cancelled like a download
+instead of breaking the session, and a slow phone isn't cut off after 60 s.
 
 **There's one reply deadline, and streamed data resets it.** A collected reply has to finish
 within `replyTimeout` (60 s); a streamed one has to deliver data at least that often. Deletes

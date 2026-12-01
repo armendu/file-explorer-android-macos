@@ -441,6 +441,20 @@ import Testing
         #expect(count(fake, MTP.Op.getObjectInfo) == 16)
     }
 
+    /// A device that ignores "depth 1" can answer with everything it holds. That must cost the
+    /// fast path, not the session, or every visit to the folder would disconnect the phone.
+    @Test func anOversizedListFallsBackWithoutBreakingTheSession() async throws {
+        let fake = FakeDevice()
+        _ = folder(fake, files: 300)
+        let device = try MTPDevice.testDevice(fake)
+        device.propListBytes = 1000
+        #expect(try await device.children(storage: 0x10001, parent: nil).count == 300)
+        #expect(!device.isDisconnected)
+        #expect(count(fake, MTP.Op.getObjectPropList) == 1)
+        #expect(try await device.children(storage: 0x10001, parent: nil).count == 300)
+        #expect(count(fake, MTP.Op.getObjectPropList) == 1)
+    }
+
     @Test(arguments: [
         Data([0xFF, 0xFF, 0xFF, 0x7F]),                                   // a count far past the data
         Data([1, 0, 0, 0, 101, 0, 0, 0, 0x02, 0xDC, 0x34, 0x12, 0, 0]),   // an unknown data type

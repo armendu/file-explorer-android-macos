@@ -6,10 +6,11 @@ public final class MTPDevice: @unchecked Sendable {
     let session: MTPSession
     /// Whether the device says it can describe a whole folder in one GetObjectPropList.
     let supportsPropList: Bool
-    /// Set, on the USB queue only, once the device has refused a property list or sent one that
-    /// didn't parse, so later folders go straight to asking item by item. Tests set it to time
-    /// or compare the slow path.
+    /// Set, on the USB queue only, once the device has refused a property list, sent one that
+    /// didn't parse or sent one too large, so later folders go straight to asking item by item.
     var listsItemByItem = false
+    /// The most one property list may be. Touched on the USB queue only; tests lower it.
+    var propListBytes = 64 << 20
 
     private let queue = DispatchQueue(label: "mtp.device", qos: .userInitiated)
     private let closed: OnceFlag
@@ -103,7 +104,8 @@ public final class MTPDevice: @unchecked Sendable {
             var described: [UInt32: MTPObject] = [:]
             if self.supportsPropList, !self.listsItemByItem, handles.count > Self.propListMinimum,
                handles.count <= Self.propListMaximum {
-                if let listed = try Self.propList(session, storage: storage, parent: parent, members: seen) {
+                if let listed = try Self.propList(session, storage: storage, parent: parent, members: seen,
+                                                  maxBytes: self.propListBytes) {
                     described = listed
                 } else {
                     self.listsItemByItem = true
@@ -130,24 +132,38 @@ public final class MTPDevice: @unchecked Sendable {
     /// The name list is the largest: at most 254 UTF-16 units and 8 bytes of header per item, so
     /// this many items fit in `propListBytes` even with every name at the limit.
     static let propListMaximum = 120_000
-    static let propListBytes = 64 << 20
+
+    private struct ListTooLarge: Error {}
 
     /// One GetObjectPropList per property, each for the whole folder. Only items in `members` are
     /// kept: Android adds the folder itself, and for the root, every storage's top level. Nil if the
-    /// device refuses or a list doesn't parse; transport and framing errors still throw.
+    /// device refuses, a list doesn't parse or one is larger than `maxBytes`; transport and framing
+    /// errors still throw.
     private static func propList(_ session: MTPSession, storage: UInt32, parent: UInt32?,
-                                 members: Set<UInt32>) throws -> [UInt32: MTPObject]? {
+                                 members: Set<UInt32>, maxBytes: Int) throws -> [UInt32: MTPObject]? {
         var formats: [UInt32: UInt64] = [:]
         var sizes: [UInt32: UInt64] = [:]
         var names: [UInt32: String] = [:]
         var dates: [UInt32: String] = [:]
         for property in [MTP.Prop.objectFormat, MTP.Prop.objectSize, MTP.Prop.objectFileName, MTP.Prop.dateModified] {
             // Handle 0 with depth 1 is the root's children; the format and group are left open.
-            let response = try session.transaction(MTP.Op.getObjectPropList, [parent ?? 0, 0, property, 0, 1],
-                                                   maxBytes: propListBytes)
+            // Streamed rather than collected: a list over the limit is cancelled like a download and
+            // the folder asked for item by item, instead of a framing error breaking the session;
+            // and each chunk resets the reply deadline, so a slow phone building a long list isn't
+            // cut off at 60 s. A device ignoring "depth 1" could otherwise send its whole contents.
+            var data = Data()
+            let response: MTPSession.Response
+            do {
+                response = try session.transaction(MTP.Op.getObjectPropList, [parent ?? 0, 0, property, 0, 1]) { chunk in
+                    guard data.count + chunk.count <= maxBytes else { throw ListTooLarge() }
+                    data.append(contentsOf: chunk)
+                }
+            } catch is ListTooLarge {
+                return nil
+            }
             guard response.code == MTP.Resp.ok else { return nil }
             do {
-                try PropList.parse(response.data) { entry in
+                try PropList.parse(data) { entry in
                     guard entry.property == property, members.contains(entry.handle) else { return }
                     switch (property, entry.value) {
                     case (MTP.Prop.objectFormat, .integer(let value)): formats[entry.handle] = value
