@@ -79,12 +79,12 @@ struct StatusScreen<Actions: View>: View {
     }
 }
 
-/// The README's "Connecting a phone" as numbered steps, so the window and the release page agree.
+/// The README's "Connecting a phone" as numbered steps; change both together.
 private struct WelcomeScreen: View {
     private static let steps: [(symbol: String, text: LocalizedStringKey)] = [
         ("cable.connector", "Connect it with a USB cable and unlock it."),
-        ("hand.tap", "Tap the “Charging this device via USB” notification and choose **File transfer**."),
-        ("xmark.app", "Quit Android File Transfer, OpenMTP or Image Capture if they’re open."),
+        ("hand.tap", "In the USB notification, choose **File transfer**."),
+        ("xmark.app", "Quit Android File Transfer, OpenMTP or Image Capture if they’re open: only one app can talk to the phone at a time."),
     ]
 
     var body: some View {
@@ -93,7 +93,9 @@ private struct WelcomeScreen: View {
                 .resizable()
                 .frame(width: 96, height: 96)
                 .accessibilityHidden(true)
-            Text("Connect an Android device").font(.title2.weight(.semibold))
+            Text("Connect an Android device")
+                .font(.title2.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 12) {
                 ForEach(Array(Self.steps.enumerated()), id: \.offset) { index, step in
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -109,7 +111,9 @@ private struct WelcomeScreen: View {
                             .accessibilityHidden(true)
                         Text(step.text).fixedSize(horizontal: false, vertical: true)
                     }
-                    .accessibilityElement(children: .combine)
+                    // The number is drawn in a circle, so VoiceOver would otherwise skip it.
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text("Step \(index + 1): ") + Text(step.text))
                 }
             }
             .frame(maxWidth: 420, alignment: .leading)

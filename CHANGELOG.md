@@ -17,6 +17,8 @@ people who use the app.
   since they can run scripts.
 * Files copied from the phone are marked as downloads as soon as copying starts, so one left
   behind by a crash or force quit is still checked by macOS before it opens.
+* A phone that reports impossibly large files no longer crashes Android Explorer when copying
+  starts.
 
 ## 0.1.0 (2026-11-29)
 

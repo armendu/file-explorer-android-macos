@@ -9,6 +9,8 @@ final class FakeDevice: MTPTransport, @unchecked Sendable {
         var isFolder = false
         var data = Data()
         var reportedSize: UInt32?
+        /// The 64-bit size answered when `reportedSize` is 0xFFFFFFFF; the data's length if nil.
+        var exactSize: UInt64?
         var modified = "20240305T203631"
     }
 
@@ -189,7 +191,7 @@ final class FakeDevice: MTPTransport, @unchecked Sendable {
         case MTP.Op.getObjectPropValue:
             guard let object = objects[c.params[0]] else { return [Self.response(MTP.Resp.invalidObjectHandle, c.tid)] }
             var w = ByteWriter()
-            Self.u64(UInt64(object.data.count), into: &w)
+            Self.u64(object.exactSize ?? UInt64(object.data.count), into: &w)
             return Self.withData(w.data, c)
         case MTP.Op.getObject:
             guard let object = objects[c.params[0]] else { return [Self.response(MTP.Resp.invalidObjectHandle, c.tid)] }

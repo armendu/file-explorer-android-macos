@@ -93,7 +93,7 @@ Sources/
   AndroidExplorer/  the app: BrowserModel (@MainActor, all state), views, App (menus, quit guard)
   mtp-probe/        command-line end-to-end check against a real device
 Tests/MTPKitTests/  Swift Testing; FakeDevice is an MTP device in memory behind MTPTransport
-Assets/            Logo.svg and the AppIcon.icns drawn from the same geometry by make_icon.swift
+Assets/             Logo.svg and the AppIcon.icns drawn from the same geometry by make_icon.swift
 Scripts/            app bundle, DMG and their checks
 ```
 

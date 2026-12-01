@@ -245,6 +245,20 @@ func waitUntil(_ condition: () -> Bool) async throws {
         }
     }
 
+    /// Two files whose claimed sizes add up past 2⁶⁴ used to trap while totalling the copy.
+    @Test func impossibleSizesFailTheCopyInsteadOfCrashing() async throws {
+        let fake = FakeDevice()
+        let huge = UInt64.max / 2 + 1
+        let ids = ["a.bin", "b.bin"].map {
+            fake.add(.init(parent: 0, name: $0, data: Data("x".utf8), reportedSize: 0xFFFF_FFFF, exactSize: huge))
+        }
+        let (model, _) = try await connectedModel(fake)
+        model.selection = Set(ids)
+        model.copySelection(to: try temporaryFolder())
+        try await waitUntil { model.alert != nil }
+        #expect(model.transfer == nil)
+    }
+
     @Test func secondTransferWaitsForTheFirst() async throws {
         let fake = FakeDevice()
         let handle = fake.add(.init(parent: 0, name: "a.txt", data: Data("a".utf8)))
@@ -277,6 +291,48 @@ func waitUntil(_ condition: () -> Bool) async throws {
         transfer.totalBytes = 100
         transfer.completedBytes = 50
         #expect(transfer.fraction == 0.5)
+    }
+
+    @Test func speedWaitsForTwoSecondsOfCopying() {
+        var transfer = Transfer(title: "Copying", totalBytes: 1000)
+        #expect(transfer.rate(at: 10) == nil)
+        transfer.started = 10
+        #expect(transfer.rate(at: 20) == nil)
+        transfer.completedBytes = 100
+        #expect(transfer.rate(at: 11.9) == nil)
+        #expect(transfer.rate(at: 12) == 50)
+    }
+
+    @Test func timeLeftRoundsUpToWhatItShows() {
+        // 10,000 bytes in 100 s: 100 bytes a second.
+        var transfer = Transfer(title: "Copying", completedBytes: 10_000, totalBytes: 10_000 + 100 * 3599, started: 0)
+        #expect(transfer.remaining(at: 100) == .seconds(3600))
+        transfer.totalBytes = 10_000 + 100 * 61
+        #expect(transfer.remaining(at: 100) == .seconds(120))
+        transfer.totalBytes = 10_000 + 100 * 42
+        #expect(transfer.remaining(at: 100) == .seconds(42))
+        transfer.totalBytes = 10_000
+        #expect(transfer.remaining(at: 100) == nil)
+        transfer.totalBytes = 1000
+        transfer.cancelRequested = true
+        #expect(transfer.remaining(at: 100) == nil)
+    }
+
+    /// A device can claim a file is 16 EB and then send one byte a minute; formatting that many
+    /// seconds used to crash the app.
+    @Test func noEstimateForAnImpossibleTransfer() {
+        let transfer = Transfer(title: "Copying", completedBytes: 1, totalBytes: .max, started: 0)
+        #expect(transfer.rate(at: 60) != nil)
+        #expect(transfer.remaining(at: 60) == nil)
+        let justOver = Transfer(title: "Copying", completedBytes: 100,
+                                totalBytes: 100 + 100 * UInt64(Transfer.longestEstimate) + 100, started: 0)
+        #expect(justOver.remaining(at: 100) == nil)
+    }
+
+    @Test func sizesSaturateInsteadOfOverflowing() {
+        #expect(UInt64(1).saturatingAdd(2) == 3)
+        #expect(UInt64.max.saturatingAdd(1) == .max)
+        #expect((UInt64.max / 2 + 1).saturatingAdd(UInt64.max / 2 + 1) == .max)
     }
 }
 

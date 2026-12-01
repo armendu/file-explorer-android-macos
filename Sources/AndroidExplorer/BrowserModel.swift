@@ -51,20 +51,41 @@ struct Transfer {
     var completedSteps = 0
     var totalSteps = 0
     var cancelRequested = false
-    /// When the steps began, after any folder scanning, so speed isn't diluted by the scan.
-    var started: Date?
+    /// System uptime when the steps began, after any folder scanning, so speed isn't diluted by
+    /// the scan. Uptime rather than the wall clock, which can be changed mid-copy.
+    var started: TimeInterval?
+
+    /// The longest estimate worth showing; sizes come from the device, so anything is possible.
+    static let longestEstimate: TimeInterval = 100 * 3600
 
     /// Bytes per second so far; nil until there's enough to go on, so the first guess isn't wild.
-    func rate(at now: Date) -> Double? {
+    func rate(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Double? {
         guard let started, completedBytes > 0 else { return nil }
-        let elapsed = now.timeIntervalSince(started)
+        let elapsed = now - started
         return elapsed >= 2 ? Double(completedBytes) / elapsed : nil
+    }
+
+    /// Time left at the current speed: whole seconds under a minute, then whole minutes, rounded
+    /// up so 3,599 s reads "1 hr" rather than "60 min". Nil when there's no estimate worth showing.
+    func remaining(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Duration? {
+        guard !cancelRequested, let rate = rate(at: now), rate > 0 else { return nil }
+        let seconds = Double(totalBytes - min(completedBytes, totalBytes)) / rate
+        guard seconds.isFinite, seconds >= 1, seconds <= Self.longestEstimate else { return nil }
+        return .seconds(seconds < 60 ? seconds.rounded(.up) : (seconds / 60).rounded(.up) * 60)
     }
 
     /// By bytes when there are any, otherwise by steps (deletes); nil while preparing.
     var fraction: Double? {
         if totalBytes > 0 { return min(1, Double(completedBytes) / Double(totalBytes)) }
         return totalSteps > 0 ? Double(completedSteps) / Double(totalSteps) : nil
+    }
+}
+
+extension UInt64 {
+    /// Sizes come from the device, so adding them up mustn't be able to trap.
+    func saturatingAdd(_ other: UInt64) -> UInt64 {
+        let (sum, overflow) = addingReportingOverflow(other)
+        return overflow ? .max : sum
     }
 }
 
@@ -441,7 +462,7 @@ final class BrowserModel {
 
         perform("Copying \(Self.describe(sources.map(\.lastPathComponent))) to \(device.name)", reloadAfter: true) { [self] in
             let plan = try await Task.detached { try TransferPlanner.upload(sources) }.value
-            let needed = plan.reduce(0) { $0 + $1.size }
+            let needed = plan.reduce(UInt64(0)) { $0.saturatingAdd($1.size) }
             let available = try await device.storages().first { $0.id == storage.id }?.freeSpace ?? 0
             guard needed <= available else { throw MTPError.notEnoughSpace(needed: needed, available: available) }
 
@@ -548,9 +569,9 @@ final class BrowserModel {
     }
 
     func runSteps(_ steps: [TransferStep]) async throws {
-        transfer?.totalBytes = steps.reduce(0) { $0 + $1.bytes }
+        transfer?.totalBytes = steps.reduce(UInt64(0)) { $0.saturatingAdd($1.bytes) }
         transfer?.totalSteps = steps.count
-        transfer?.started = Date()
+        transfer?.started = ProcessInfo.processInfo.systemUptime
         var done: UInt64 = 0
         for (index, step) in steps.enumerated() {
             if transfer?.cancelRequested != false { throw MTPError.cancelled }
@@ -559,14 +580,14 @@ final class BrowserModel {
             let base = done
             let watcher = Task { [weak self] in
                 while !Task.isCancelled {
-                    self?.transfer?.completedBytes = base + progress.bytes
+                    self?.transfer?.completedBytes = base.saturatingAdd(progress.bytes)
                     if self?.transfer?.cancelRequested != false { progress.cancel() }
                     try? await Task.sleep(for: .milliseconds(100))
                 }
             }
             defer { watcher.cancel() }
             try await step.action(progress)
-            done += step.bytes
+            done = done.saturatingAdd(step.bytes)
             transfer?.completedBytes = done
             transfer?.completedSteps = index + 1
         }

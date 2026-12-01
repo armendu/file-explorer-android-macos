@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import MTPKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -178,6 +179,7 @@ private struct StorageRow: View {
 private struct FileTable: View {
     @Environment(BrowserModel.self) private var model
     @State private var isDropTarget = false
+    @State private var dateFormatter = Self.makeDateFormatter()
 
     var body: some View {
         @Bindable var model = model
@@ -190,7 +192,7 @@ private struct FileTable: View {
             }
             .width(min: 180, ideal: 360)
             TableColumn("Date Modified", value: \.modified) { row in
-                Text(row.object.modified.map(Self.dateFormatter.string(from:)) ?? "--")
+                Text(row.object.modified.map(dateFormatter.string(from:)) ?? "--")
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -263,12 +265,16 @@ private struct FileTable: View {
                 ZStack(alignment: .bottom) {
                     RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.06))
                     RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 3)
+                    // A material capsule reads with every accent colour; white on yellow doesn't.
                     Text("Copy to “\(model.location?.path.last?.name ?? model.deviceName)”")
                         .fontWeight(.semibold)
-                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 5)
-                        .background(Color.accentColor, in: Capsule())
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.accentColor, lineWidth: 1.5))
+                        .padding(.horizontal, 24)
                         .padding(.bottom, 14)
                 }
                 .padding(2)
@@ -276,16 +282,22 @@ private struct FileTable: View {
             }
         }
         .overlay { emptyState }
+        // A formatter keeps the pattern it was made with, so a new 12/24-hour or region setting,
+        // or midnight turning "Today" into "Yesterday", needs a new one.
+        .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)
+            .merge(with: NotificationCenter.default.publisher(for: .NSCalendarDayChanged))
+            .receive(on: RunLoop.main)) { _ in dateFormatter = Self.makeDateFormatter() }
     }
 
     /// Finder's dates: "Today at 14:03", then the date.
-    private static let dateFormatter: DateFormatter = {
+    private static func makeDateFormatter() -> DateFormatter {
         let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
         formatter.doesRelativeDateFormatting = true
         return formatter
-    }()
+    }
 
     @ViewBuilder private var emptyState: some View {
         if model.isLoading && model.rows.isEmpty {
@@ -422,13 +434,10 @@ private struct TransferPanel: View {
     /// "1.2 GB of 3.4 GB · 28 MB/s · About 1 min left" once there's a speed to go on.
     private var amounts: String {
         var parts = ["\(byteCount(transfer.completedBytes)) of \(byteCount(transfer.totalBytes))"]
-        if !transfer.cancelRequested, let rate = transfer.rate(at: .now), rate > 0 {
+        if !transfer.cancelRequested, let rate = transfer.rate(), rate > 0 {
             parts.append("\(byteCount(UInt64(rate)))/s")
-            let remaining = Double(transfer.totalBytes - min(transfer.completedBytes, transfer.totalBytes)) / rate
-            if remaining >= 1 {
-                let left = Duration.seconds(remaining.rounded(.up))
-                    .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 1))
-                parts.append("About \(left) left")
+            if let left = transfer.remaining() {
+                parts.append("About \(left.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))) left")
             }
         }
         return parts.joined(separator: " · ")
