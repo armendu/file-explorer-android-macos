@@ -521,6 +521,52 @@ func waitUntil(_ condition: () -> Bool) async throws {
         #expect(model.transfer == nil && model.previewURL == nil)
     }
 
+    @Test func aNewSelectionSupersedesACopyInProgress() async throws {
+        let fake = FakeDevice()
+        let a = fake.add(.init(parent: 0, name: "a.mov", data: Data(count: 200_000)))
+        let b = fake.add(.init(parent: 0, name: "b.txt", data: Data("b".utf8)))
+        let (model, _) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        model.selection = [a]
+        model.togglePreview()
+        try await waitUntil { model.transfer != nil }
+        // Still copying, so nothing to show yet, but the panel is on its way and follows the selection.
+        #expect(model.isPreviewing && model.previewURL == nil)
+        fake.readDelay = 0
+        model.selection = [b]
+        model.previewSelection()
+        try await waitUntil { model.previewURL?.lastPathComponent == "b.txt" }
+        #expect(try Data(contentsOf: #require(model.previewURL)) == Data("b".utf8))
+        #expect(model.alert == nil)
+        try await waitUntil { model.transfer == nil && model.previewURL?.lastPathComponent == "b.txt" }
+    }
+
+    @Test func unplugDuringACopyClosesThePreviewQuietly() async throws {
+        let fake = FakeDevice()
+        let id = fake.add(.init(parent: 0, name: "big.mov", data: Data(count: 200_000)))
+        let (model, device) = try await connectedModel(fake)
+        fake.readDelay = 0.05
+        model.selection = [id]
+        model.togglePreview()
+        try await waitUntil { model.transfer != nil }
+        device.markDisconnected()
+        try await waitUntil { model.device == nil && model.transfer == nil }
+        #expect(!model.isPreviewing && model.previewURL == nil)
+        #expect(model.alert == nil)
+    }
+
+    @Test func releasingTheDeviceDeletesItsPreviewCopies() async throws {
+        let fake = FakeDevice()
+        let id = fake.add(.init(parent: 0, name: "p.jpg", data: Data("jpg".utf8)))
+        let (model, device) = try await connectedModel(fake)
+        model.selection = [id]
+        model.togglePreview()
+        try await waitUntil { model.previewURL != nil }
+        let folder = try #require(model.previewURL).deletingLastPathComponent()
+        device.markDisconnected()
+        try await waitUntil { !FileManager.default.fileExists(atPath: folder.path) }
+    }
+
     @Test func closingWhileCopyingCancelsTheCopy() async throws {
         let fake = FakeDevice()
         let id = fake.add(.init(parent: 0, name: "big.mov", data: Data(count: 200_000)))
@@ -533,5 +579,73 @@ func waitUntil(_ condition: () -> Bool) async throws {
         try await waitUntil { model.transfer == nil }
         #expect(model.previewURL == nil)
         #expect(model.alert == nil)
+    }
+}
+
+/// A value tests change while the model reads it from another thread.
+final class Locked<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
+
+@MainActor @Suite struct HeldDeviceTests {
+    @Test func aHeldPhoneIsNamedThenConnectsOnceFree() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let holder = Locked<String?>("ptpcamerad")
+        let opens = Locked(0)
+        let source = BrowserModel.DeviceSource(
+            candidates: { [MTPCandidate(id: 1, productName: "Pixel 6 Pro", holder: holder.value)] },
+            unsharedAndroids: { [] },
+            open: { _, _ in
+                opens.value += 1
+                return try MTPDevice.testDevice(fake)
+            })
+        let model = BrowserModel(autoConnect: false, source: source)
+
+        await model.tick()
+        guard case .held(let device, let by) = model.state else { Issue.record("should be held, is \(model.state)"); return }
+        #expect(device == "Pixel 6 Pro" && by == "ptpcamerad")
+        // Opening would only fail with "busy", so it isn't tried while the phone is held.
+        #expect(opens.value == 0)
+
+        holder.value = nil
+        await model.tick()
+        guard case .connected = model.state else { Issue.record("should be connected, is \(model.state)"); return }
+        #expect(opens.value == 1)
+    }
+
+    @Test func aFreePhoneIsPreferredOverAHeldOne() async throws {
+        let fake = FakeDevice()
+        _ = fake.add(.init(parent: 0, name: "a.txt"))
+        let opened = Locked<UInt64?>(nil)
+        let source = BrowserModel.DeviceSource(
+            candidates: { [MTPCandidate(id: 1, productName: "Held", holder: "Image Capture"),
+                           MTPCandidate(id: 2, productName: "Free", holder: nil)] },
+            unsharedAndroids: { [] },
+            open: { candidate, _ in
+                opened.value = candidate.id
+                return try MTPDevice.testDevice(fake)
+            })
+        let model = BrowserModel(autoConnect: false, source: source)
+        await model.tick()
+        guard case .connected = model.state else { Issue.record("should be connected, is \(model.state)"); return }
+        #expect(opened.value == 2)
+    }
+
+    @Test func noPhoneIsWaitingAndNamesOneInAnotherMode() async throws {
+        let source = BrowserModel.DeviceSource(
+            candidates: { [] },
+            unsharedAndroids: { [UnsharedAndroid(productName: "Pixel 6 Pro", mode: .webcam)] },
+            open: { _, _ in throw MTPError.disconnected })
+        let model = BrowserModel(autoConnect: false, source: source)
+        await model.tick()
+        guard case .waiting = model.state else { Issue.record("should be waiting, is \(model.state)"); return }
+        #expect(model.unshared == UnsharedAndroid(productName: "Pixel 6 Pro", mode: .webcam))
     }
 }

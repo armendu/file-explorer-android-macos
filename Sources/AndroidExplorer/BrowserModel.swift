@@ -162,7 +162,19 @@ final class BrowserModel {
         let rows: [FileRow]
     }
 
-    init(autoConnect: Bool = true) {
+    /// Where devices come from: the USB registry, or a fake in tests.
+    struct DeviceSource: Sendable {
+        var candidates: @Sendable () -> [MTPCandidate] = MTPDeviceFinder.candidates
+        var unsharedAndroids: @Sendable () -> [UnsharedAndroid] = MTPDeviceFinder.unsharedAndroids
+        var open: @Sendable (MTPCandidate, @escaping @Sendable () -> Void) throws -> MTPDevice = {
+            try MTPDeviceFinder.open($0, onDisconnect: $1)
+        }
+    }
+
+    let source: DeviceSource
+
+    init(autoConnect: Bool = true, source: DeviceSource = DeviceSource()) {
+        self.source = source
         guard autoConnect else { return }
         LocalFiles.clearTemporaryFiles()
         Task { [weak self] in
@@ -207,11 +219,12 @@ final class BrowserModel {
 
     // MARK: Connection
 
-    private func tick() async {
+    /// One poll of the USB registry; runs every 1.5 s while the app is open.
+    func tick() async {
         switch state {
         case .waiting, .failed, .held:
-            let candidates = MTPDeviceFinder.candidates()
-            unshared = candidates.isEmpty ? MTPDeviceFinder.unsharedAndroids().first : nil
+            let candidates = source.candidates()
+            unshared = candidates.isEmpty ? source.unsharedAndroids().first : nil
             // Opening one another process holds only fails, so say who has it instead of trying.
             let free = candidates.filter { $0.holder == nil }
             if !free.isEmpty {
@@ -222,7 +235,7 @@ final class BrowserModel {
                 state = .waiting
             }
         case .ejected:
-            if MTPDeviceFinder.candidates().isEmpty { state = .waiting }
+            if source.candidates().isEmpty { state = .waiting }
         case .locked:
             await refreshStorages()
         case .connected, .connecting:
@@ -241,7 +254,7 @@ final class BrowserModel {
                 Task { @MainActor in self?.deviceWentAway() }
             }
             do {
-                await attach(try await Self.open(candidate, onDisconnect: onDisconnect))
+                await attach(try await Self.open(candidate, with: source, onDisconnect: onDisconnect))
                 return
             } catch {
                 firstError = firstError ?? error
@@ -251,11 +264,11 @@ final class BrowserModel {
     }
 
     /// Opening blocks on USB I/O, so it runs on a dispatch thread rather than the shared task pool.
-    private nonisolated static func open(_ candidate: MTPCandidate,
+    private nonisolated static func open(_ candidate: MTPCandidate, with source: DeviceSource,
                                          onDisconnect: @escaping @Sendable () -> Void) async throws -> MTPDevice {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result { try MTPDeviceFinder.open(candidate, onDisconnect: onDisconnect) })
+                continuation.resume(with: Result { try source.open(candidate, onDisconnect) })
             }
         }
     }
@@ -304,6 +317,8 @@ final class BrowserModel {
         pendingDeletion = nil
         previewURL = nil
         previewWanted = nil
+        // A session's previews can be gigabytes of video; the next launch would only clear them then.
+        Self.removeCopies(previewCopies.values)
         previewCopies = [:]
         namePrompt = nil
         loadTask?.cancel()
@@ -429,8 +444,20 @@ final class BrowserModel {
     // MARK: Quick Look
 
     /// Space: preview the selected file, or close the preview.
+    /// Open, or still copying the file it will open.
+    var isPreviewing: Bool { previewURL != nil || previewWanted != nil }
+
     func togglePreview() {
-        if previewURL != nil || previewWanted != nil { closePreview() } else { previewSelection() }
+        if isPreviewing { closePreview() } else { previewSelection() }
+    }
+
+    /// Each copy is alone in its own folder in the app's temporary directory.
+    private static func removeCopies(_ urls: some Collection<URL>) {
+        guard !urls.isEmpty else { return }
+        let folders = urls.map { $0.deletingLastPathComponent() }
+        Task.detached(priority: .utility) {
+            for folder in folders { try? FileManager.default.removeItem(at: folder) }
+        }
     }
 
     func closePreview() {
@@ -465,7 +492,12 @@ final class BrowserModel {
             defer { previewLoading = nil }
             do {
                 let url = try await withTransfer("Previewing “\(object.name)”") { try await downloadToTemporaryFile(object) }
-                guard self.device === device else { return }
+                // The phone was unplugged meanwhile. Carry on rather than return: Space may already
+                // have asked for a file on the device that replaced it.
+                guard self.device === device else {
+                    Self.removeCopies([url])
+                    continue
+                }
                 previewCopies[key] = url
                 if previewWanted?.id == object.id {
                     previewWanted = nil
@@ -478,7 +510,7 @@ final class BrowserModel {
                 previewWanted = nil
                 NSSound.beep()
             } catch {
-                guard self.device === device else { return }
+                guard self.device === device else { continue }
                 previewWanted = nil
                 alert = AlertMessage(title: "“\(object.name)” can’t be previewed", message: error.localizedDescription)
             }

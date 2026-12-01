@@ -272,12 +272,13 @@ private struct FileTable: View {
         }
         // Space previews, as in Finder; while the preview is open it follows the selection.
         .onKeyPress(.space) {
-            guard model.previewURL != nil || model.canPreview else { return .ignored }
+            guard model.isPreviewing || model.canPreview else { return .ignored }
             model.togglePreview()
             return .handled
         }
         .onChange(of: model.selection) {
-            if model.previewURL != nil { model.previewSelection() }
+            // Also while the first copy is still on its way, so the panel opens on what's selected.
+            if model.isPreviewing { model.previewSelection() }
         }
         .quickLookPreview(Binding(get: { model.previewURL }, set: { if $0 == nil { model.closePreview() } }))
         .contextMenu(forSelectionType: UInt32.self) { ids in
