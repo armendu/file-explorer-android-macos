@@ -34,7 +34,8 @@ final class MTPSession {
 
     /// Command → optional data out → data in (collected, or streamed to `sink`) → response.
     func transaction(_ op: UInt16, _ params: [UInt32] = [], dataOut: DataOut? = nil, timeout: TimeInterval? = nil,
-                     sink: ((UnsafeRawBufferPointer) throws -> Void)? = nil) throws -> Response {
+                     maxBytes: Int? = nil, sink: ((UnsafeRawBufferPointer) throws -> Void)? = nil) throws -> Response {
+        let maxCollectedBytes = maxBytes ?? self.maxCollectedBytes
         if isClosed() { throw MTPError.disconnected }
         transactionID = transactionID == 0xFFFF_FFFE ? 1 : transactionID &+ 1
         let tid = transactionID
@@ -151,6 +152,7 @@ enum MTP {
         static let getDevicePropValue: UInt16 = 0x1015
         static let getObjectPropValue: UInt16 = 0x9803
         static let setObjectPropValue: UInt16 = 0x9804
+        static let getObjectPropList: UInt16 = 0x9805
     }
 
     enum Resp {
@@ -160,8 +162,10 @@ enum MTP {
     }
 
     enum Prop {
+        static let objectFormat: UInt32 = 0xDC02
         static let objectSize: UInt32 = 0xDC04
         static let objectFileName: UInt32 = 0xDC07
+        static let dateModified: UInt32 = 0xDC09
         static let deviceFriendlyName: UInt32 = 0xD402
     }
 

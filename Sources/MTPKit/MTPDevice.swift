@@ -4,6 +4,12 @@ import Foundation
 public final class MTPDevice: @unchecked Sendable {
     public let name: String
     let session: MTPSession
+    /// Whether the device says it can describe a whole folder in one GetObjectPropList.
+    let supportsPropList: Bool
+    /// Set, on the USB queue only, once the device has refused a property list or sent one that
+    /// didn't parse, so later folders go straight to asking item by item. Tests set it to time
+    /// or compare the slow path.
+    var listsItemByItem = false
 
     private let queue = DispatchQueue(label: "mtp.device", qos: .userInitiated)
     private let closed: OnceFlag
@@ -15,7 +21,7 @@ public final class MTPDevice: @unchecked Sendable {
     init(transport: MTPTransport, onDisconnect: @escaping @Sendable () -> Void) throws {
         let closed = OnceFlag()
         let session = MTPSession(transport: transport, isClosed: { closed.isSet })
-        name = try Self.openSession(session)
+        (name, supportsPropList) = try Self.openSession(session)
         self.session = session
         self.closed = closed
         self.onDisconnect = onDisconnect
@@ -45,7 +51,7 @@ public final class MTPDevice: @unchecked Sendable {
         if closed.set() { onDisconnect() }
     }
 
-    private static func openSession(_ session: MTPSession) throws -> String {
+    private static func openSession(_ session: MTPSession) throws -> (name: String, supportsPropList: Bool) {
         var response = try session.transaction(MTP.Op.openSession, [1])
         if response.code == MTP.Resp.sessionAlreadyOpen {
             _ = try session.transaction(MTP.Op.closeSession)
@@ -59,7 +65,8 @@ public final class MTPDevice: @unchecked Sendable {
         _ = try info.u16()
         _ = try info.string()
         _ = try info.u16()
-        for _ in 0..<5 { _ = try info.u16Array() }
+        let operations = try info.u16Array()
+        for _ in 0..<4 { _ = try info.u16Array() }
         let manufacturer = try info.string()
         let model = try info.string()
 
@@ -67,7 +74,7 @@ public final class MTPDevice: @unchecked Sendable {
         let fallback = [manufacturer.prefix(1).uppercased() + manufacturer.dropFirst(), model]
             .filter { !$0.isEmpty }.joined(separator: " ")
         let chosen = [friendly ?? "", fallback].first { !$0.isEmpty } ?? "Android device"
-        return FileName.sanitized(chosen)
+        return (FileName.sanitized(chosen), operations.contains(MTP.Op.getObjectPropList))
     }
 
     // MARK: Browsing
@@ -82,13 +89,33 @@ public final class MTPDevice: @unchecked Sendable {
     }
 
     /// Children of `parent` (nil = storage root). Items the device can't describe are left out.
+    ///
+    /// GetObjectHandles says what's in the folder. Describing each item with GetObjectInfo is one
+    /// round trip per item, so a folder of thousands of photos took tens of seconds; a property
+    /// list describes the whole folder in four. Anything it leaves out is asked for item by item.
     public func children(storage: UInt32, parent: UInt32?) async throws -> [MTPObject] {
         try await run { session, cancelled in
             var reader = ByteReader(try session.transaction(
                 MTP.Op.getObjectHandles, [storage, 0, parent ?? MTP.root]).checked("GetObjectHandles").data)
             var seen = Set<UInt32>()
+            let handles = try reader.u32Array().filter { seen.insert($0).inserted }
+
+            var described: [UInt32: MTPObject] = [:]
+            if self.supportsPropList, !self.listsItemByItem, handles.count > Self.propListMinimum,
+               handles.count <= Self.propListMaximum {
+                if let listed = try Self.propList(session, storage: storage, parent: parent, members: seen) {
+                    described = listed
+                } else {
+                    self.listsItemByItem = true
+                }
+            }
+
             var result: [MTPObject] = []
-            for handle in try reader.u32Array() where seen.insert(handle).inserted {
+            for handle in handles {
+                if let object = described[handle] {
+                    result.append(object)
+                    continue
+                }
                 if cancelled.isSet { throw MTPError.cancelled }
                 if let object = try Self.skippingUnreadable({ try Self.objectInfo(session, handle) }) {
                     result.append(object)
@@ -96,6 +123,55 @@ public final class MTPDevice: @unchecked Sendable {
             }
             return result
         }
+    }
+
+    /// Below this many items, asking item by item is no more round trips than the four lists.
+    static let propListMinimum = 4
+    /// The name list is the largest: at most 254 UTF-16 units and 8 bytes of header per item, so
+    /// this many items fit in `propListBytes` even with every name at the limit.
+    static let propListMaximum = 120_000
+    static let propListBytes = 64 << 20
+
+    /// One GetObjectPropList per property, each for the whole folder. Only items in `members` are
+    /// kept: Android adds the folder itself, and for the root, every storage's top level. Nil if the
+    /// device refuses or a list doesn't parse; transport and framing errors still throw.
+    private static func propList(_ session: MTPSession, storage: UInt32, parent: UInt32?,
+                                 members: Set<UInt32>) throws -> [UInt32: MTPObject]? {
+        var formats: [UInt32: UInt64] = [:]
+        var sizes: [UInt32: UInt64] = [:]
+        var names: [UInt32: String] = [:]
+        var dates: [UInt32: String] = [:]
+        for property in [MTP.Prop.objectFormat, MTP.Prop.objectSize, MTP.Prop.objectFileName, MTP.Prop.dateModified] {
+            // Handle 0 with depth 1 is the root's children; the format and group are left open.
+            let response = try session.transaction(MTP.Op.getObjectPropList, [parent ?? 0, 0, property, 0, 1],
+                                                   maxBytes: propListBytes)
+            guard response.code == MTP.Resp.ok else { return nil }
+            do {
+                try PropList.parse(response.data) { entry in
+                    guard entry.property == property, members.contains(entry.handle) else { return }
+                    switch (property, entry.value) {
+                    case (MTP.Prop.objectFormat, .integer(let value)): formats[entry.handle] = value
+                    case (MTP.Prop.objectSize, .integer(let value)): sizes[entry.handle] = value
+                    case (MTP.Prop.objectFileName, .string(let value)): names[entry.handle] = value
+                    case (MTP.Prop.dateModified, .string(let value)): dates[entry.handle] = value
+                    default: break
+                    }
+                }
+            } catch MTPError.unreadable {
+                return nil
+            }
+        }
+
+        var result: [UInt32: MTPObject] = [:]
+        for handle in members {
+            guard let format = formats[handle], let name = names[handle] else { continue }
+            let isFolder = format == UInt64(MTP.folderFormat)
+            guard isFolder || sizes[handle] != nil else { continue }
+            result[handle] = MTPObject(id: handle, storageID: storage, name: FileName.sanitized(name), isFolder: isFolder,
+                                       size: isFolder ? 0 : sizes[handle] ?? 0,
+                                       modified: dates[handle].flatMap(MTP.parseDate))
+        }
+        return result
     }
 
     // MARK: Transfers

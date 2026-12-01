@@ -28,6 +28,8 @@ final class FakeDevice: MTPTransport, @unchecked Sendable {
     var storageAccess: UInt16 = 0
     var freeSpace: UInt64 = 20_000_000_000
     var friendlyName: String? = "Test Tab"
+    /// Advertise GetObjectPropList in the device info, as Android does.
+    var supportsPropList = true
     var sessionAlreadyOpen = false
 
     /// Rewrites the transfers sent for a command; return nil to use the normal reply.
@@ -161,7 +163,9 @@ final class FakeDevice: MTPTransport, @unchecked Sendable {
         case MTP.Op.getDeviceInfo:
             var w = ByteWriter()
             w.u16(100); w.u32(6); w.u16(100); try! w.string("android.com: 1.0;"); w.u16(0)
-            for _ in 0..<5 { w.u32(0) }
+            let operations = [MTP.Op.getObjectHandles, MTP.Op.getObjectInfo] + (supportsPropList ? [MTP.Op.getObjectPropList] : [])
+            w.u32(UInt32(operations.count)); operations.forEach { w.u16($0) }
+            for _ in 0..<4 { w.u32(0) }
             try! w.string("samsung"); try! w.string("SM-X710"); try! w.string("1"); try! w.string("SERIAL")
             return Self.withData(w.data, c)
         case MTP.Op.getDevicePropValue:
@@ -223,9 +227,38 @@ final class FakeDevice: MTPTransport, @unchecked Sendable {
         case MTP.Op.deleteObject:
             objects[c.params[0]] = nil
             return [Self.response(ok, c.tid)]
+        case MTP.Op.getObjectPropList:
+            return Self.withData(propList(c.params), c)
         default:
             return [Self.response(0x2005, c.tid)]
         }
+    }
+
+    /// Like Android: handle 0 is the root's children, any other handle is that object and, at
+    /// depth 1, its children; 0xFFFFFFFF asks for every property.
+    private func propList(_ params: [UInt32]) -> Data {
+        let (handle, property, depth) = (params[0], params[2], params[4])
+        var listed = handle == 0 ? [] : [handle].filter { objects[$0] != nil }
+        if handle == 0 || depth == 1 { listed += objects.filter { $0.value.parent == handle }.keys.sorted() }
+        var w = ByteWriter()
+        var count: UInt32 = 0
+        var body = ByteWriter()
+        for h in listed {
+            let o = objects[h]!
+            for p in [MTP.Prop.objectFormat, MTP.Prop.objectSize, MTP.Prop.objectFileName, MTP.Prop.dateModified]
+            where property == 0xFFFF_FFFF || property == p {
+                body.u32(h); body.u16(UInt16(p))
+                switch p {
+                case MTP.Prop.objectFormat: body.u16(0x0004); body.u16(o.isFolder ? MTP.folderFormat : 0x3000)
+                case MTP.Prop.objectSize: body.u16(0x0008); Self.u64(o.exactSize ?? UInt64(o.data.count), into: &body)
+                case MTP.Prop.objectFileName: body.u16(0xFFFF); Self.rawString(o.name, into: &body)
+                default: body.u16(0xFFFF); Self.rawString(o.modified, into: &body)
+                }
+                count += 1
+            }
+        }
+        w.u32(count)
+        return w.data + body.data
     }
 
     // MARK: Container builders

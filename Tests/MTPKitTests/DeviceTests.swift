@@ -388,3 +388,99 @@ import Testing
         #expect(try await device.storages().count == 1)
     }
 }
+
+@Suite struct PropListTests {
+    private func folder(_ fake: FakeDevice, files: Int) -> [UInt32] {
+        (0..<files).map { fake.add(.init(parent: 0, name: "IMG_\($0).jpg", data: Data(repeating: 1, count: $0))) }
+    }
+
+    private func count(_ fake: FakeDevice, _ op: UInt16) -> Int { fake.commands.filter { $0.op == op }.count }
+
+    @Test func aBigFolderTakesFourListsNotOneRequestPerItem() async throws {
+        let fake = FakeDevice()
+        let ids = folder(fake, files: 300)
+        _ = fake.add(.init(parent: 0, name: "Camera", isFolder: true))
+        let device = try MTPDevice.testDevice(fake)
+        let listed = try await device.children(storage: 0x10001, parent: nil)
+        #expect(listed.count == 301)
+        #expect(count(fake, MTP.Op.getObjectPropList) == 4)
+        #expect(count(fake, MTP.Op.getObjectInfo) == 0)
+        let file = try #require(listed.first { $0.id == ids[7] })
+        #expect(file.name == "IMG_7.jpg" && file.size == 7 && !file.isFolder && file.modified != nil)
+        #expect(listed.first { $0.name == "Camera" }?.isFolder == true)
+    }
+
+    @Test func listsMatchAskingItemByItem() async throws {
+        let fake = FakeDevice()
+        _ = folder(fake, files: 10)
+        _ = fake.add(.init(parent: 0, name: "big.mkv", data: Data("x".utf8), reportedSize: 0xFFFF_FFFF, exactSize: 5 << 32))
+        _ = fake.add(.init(parent: 0, name: "a/b:c\u{202E}.txt"))
+        let fast = try await MTPDevice.testDevice(fake).children(storage: 0x10001, parent: nil)
+        fake.supportsPropList = false
+        let slow = try await MTPDevice.testDevice(fake).children(storage: 0x10001, parent: nil)
+        #expect(fast == slow)
+        #expect(fast.first { $0.name == "big.mkv" }?.size == 5 << 32)
+    }
+
+    @Test func subfoldersLeaveOutTheFolderItself() async throws {
+        let fake = FakeDevice()
+        let dcim = fake.add(.init(parent: 0, name: "DCIM", isFolder: true))
+        for n in 0..<6 { _ = fake.add(.init(parent: dcim, name: "\(n).jpg")) }
+        let listed = try await MTPDevice.testDevice(fake).children(storage: 0x10001, parent: dcim)
+        #expect(listed.map(\.name).sorted() == (0..<6).map { "\($0).jpg" })
+    }
+
+    @Test func refusedListsFallBackAndAreNotAskedAgain() async throws {
+        let fake = FakeDevice()
+        _ = folder(fake, files: 8)
+        fake.override = { $0.op == MTP.Op.getObjectPropList ? [FakeDevice.response(0x2005, $0.tid)] : nil }
+        let device = try MTPDevice.testDevice(fake)
+        #expect(try await device.children(storage: 0x10001, parent: nil).count == 8)
+        #expect(try await device.children(storage: 0x10001, parent: nil).count == 8)
+        #expect(count(fake, MTP.Op.getObjectPropList) == 1)
+        #expect(count(fake, MTP.Op.getObjectInfo) == 16)
+    }
+
+    @Test(arguments: [
+        Data([0xFF, 0xFF, 0xFF, 0x7F]),                                   // a count far past the data
+        Data([1, 0, 0, 0, 101, 0, 0, 0, 0x02, 0xDC, 0x34, 0x12, 0, 0]),   // an unknown data type
+        Data([1, 0, 0, 0, 101, 0, 0, 0, 0x07, 0xDC, 0xFF, 0xFF, 40]),     // a string cut short
+        Data([1, 0, 0, 0, 101, 0, 0, 0, 0x07, 0xDC, 0x06, 0x40, 0xFF, 0xFF, 0xFF, 0x0F]), // an array past the data
+    ])
+    func unreadableListsFallBackWithoutBreakingTheSession(reply: Data) async throws {
+        let fake = FakeDevice()
+        _ = folder(fake, files: 8)
+        fake.override = { $0.op == MTP.Op.getObjectPropList ? FakeDevice.withData(reply, $0) : nil }
+        let device = try MTPDevice.testDevice(fake)
+        #expect(try await device.children(storage: 0x10001, parent: nil).count == 8)
+        #expect(!device.isDisconnected)
+    }
+
+    @Test func itemsTheListsMissAreAskedForOneByOne() async throws {
+        let fake = FakeDevice()
+        let ids = folder(fake, files: 8)
+        // Names for every item but the first, and an entry for an item that isn't in the folder.
+        fake.override = { c in
+            guard c.op == MTP.Op.getObjectPropList, c.params[2] == MTP.Prop.objectFileName else { return nil }
+            var w = ByteWriter()
+            w.u32(UInt32(ids.count))
+            for h in ids.dropFirst() + [9999] {
+                w.u32(h); w.u16(UInt16(MTP.Prop.objectFileName)); w.u16(0xFFFF); try! w.string("n\(h)")
+            }
+            return FakeDevice.withData(w.data, c)
+        }
+        let listed = try await MTPDevice.testDevice(fake).children(storage: 0x10001, parent: nil)
+        #expect(listed.count == 8)
+        #expect(listed.first { $0.id == ids[0] }?.name == "IMG_0.jpg")
+        #expect(listed.first { $0.id == ids[1] }?.name == "n\(ids[1])")
+        #expect(!listed.contains { $0.id == 9999 })
+        #expect(count(fake, MTP.Op.getObjectInfo) == 1)
+    }
+
+    @Test func smallFoldersAskItemByItem() async throws {
+        let fake = FakeDevice()
+        _ = folder(fake, files: 3)
+        _ = try await MTPDevice.testDevice(fake).children(storage: 0x10001, parent: nil)
+        #expect(count(fake, MTP.Op.getObjectPropList) == 0)
+    }
+}
