@@ -9,6 +9,8 @@ people who use the app.
   Dock, Finder and About.
 * On macOS 26 and later the window uses Liquid Glass: a floating sidebar, a toolbar the files
   scroll under, and glass for the copy progress and the drop label.
+* The sidebar names the phone in bold above its storages, and the used-space bar stays visible
+  on the selected storage.
 * The window you see before a phone is connected shows three numbered steps for getting it
   to share its files, and says it's already looking for one.
 * A phone that's plugged in but set to webcam, USB tethering, MIDI or charging only is named

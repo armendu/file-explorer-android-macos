@@ -130,23 +130,54 @@ private struct Sidebar: View {
             Section {
                 ForEach(model.storages) { StorageRow(storage: $0).tag($0.id) }
             } header: {
-                HStack {
-                    Label(model.deviceName, systemImage: "smartphone")
-                    Spacer()
-                    Button { model.eject() } label: { Image(systemName: "eject") }
-                        .buttonStyle(.borderless)
-                        .help("Eject \(model.deviceName) so another app can use it")
-                        .accessibilityLabel("Eject")
-                        .disabled(model.transfer != nil)
-                }
+                DeviceHeader()
             }
         }
         .listStyle(.sidebar)
     }
 }
 
+/// The phone itself, above its storages: a name you can read at a glance rather than a faint
+/// section label, and Eject beside it as in Finder.
+private struct DeviceHeader: View {
+    @Environment(BrowserModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "smartphone")
+                .font(.system(size: 20, weight: .light))
+                .foregroundStyle(.secondary)
+                .frame(width: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.deviceName)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(model.deviceName)
+                Text("Connected over USB")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Button { model.eject() } label: { Image(systemName: "eject") }
+                .buttonStyle(.borderless)
+                .help("Eject \(model.deviceName) so another app can use it")
+                .accessibilityLabel("Eject \(model.deviceName)")
+                .disabled(model.transfer != nil)
+        }
+        .textCase(nil)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
+        .accessibilityElement(children: .contain)
+    }
+}
+
 private struct StorageRow: View {
     let storage: MTPStorage
+    /// Increased on the selected row, where an accent bar would vanish into the accent highlight.
+    @Environment(\.backgroundProminence) private var prominence
 
     private var used: Double {
         storage.capacity == 0 ? 0 : Double(storage.capacity - storage.freeSpace) / Double(storage.capacity)
@@ -165,7 +196,7 @@ private struct StorageRow: View {
                         .controlSize(.mini)
                         .accessibilityLabel("Space used")
                         // Nearly full is a warning, not an error; the words below say the same.
-                        .tint(used > 0.9 ? .orange : .accentColor)
+                        .tint(used > 0.9 ? .orange : prominence == .increased ? .white : .accentColor)
                     Text("\(byteCount(storage.freeSpace)) free of \(byteCount(storage.capacity))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
